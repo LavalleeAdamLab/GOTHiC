@@ -1,5 +1,6 @@
 import pandas as pd
 import numpy as np
+import matplotlib
 import matplotlib.pyplot as plt
 from itertools import combinations
 import csv
@@ -16,19 +17,28 @@ from goatools import obo_parser
 import subprocess
 from scipy import stats as sps
 import datetime
-import gnuplotlib as gp
 import os
 import importlib
 import seaborn as sns
-import gcMapExplorer.lib as gmlib
 import fanc
-
+from scipy.sparse import coo_matrix, coo_array, csr_matrix, csc_matrix, vstack
+from scipy.stats import gaussian_kde, ks_2samp, pearsonr
+from scipy.sparse.linalg import eigsh
+from iced import normalization
+from gprofiler import gprofiler
+from sklearn.cluster import OPTICS
+from sklearn.decomposition import PCA
+import markov_clustering as mcl
+import hicstraw
+import math
+import logging
 
 if sys.version_info[0] < 3:
     import StringIO
 else:
     from io import StringIO
 
+# GOTHiC: Gene Ontology Topology from Hi-C data
 
 # utility function to quickly get line count of file for tracking progress through file iteration
 def count_generator(reader):
@@ -375,6 +385,189 @@ def hic_adjlist_to_graphml(adjlist, fileprefix="HicGraph"):
     g.save(mlname)
 
 
+# creates hic network from .pairs file
+def create_graph_from_pairs(pairsfile, outfile, binsize=250000, verbose=False, outtsv=None):
+    # instantiate list of chromosomes
+    chrlist = ['chr1', 'chr2', 'chr3', 'chr4', 'chr5', 'chr6', 'chr7', 'chr8', 'chr9', 'chr10', 'chr11', 'chr12',
+               'chr13',
+               'chr14', 'chr15', 'chr16', 'chr17', 'chr18', 'chr19', 'chr20', 'chr21', 'chr22', 'chrX', 'chrY']
+
+    if verbose:
+        print("getting chromosome sizes...")
+    # get chrom sizes from file
+    chromsizedict = {}
+    with open(pairsfile, "r") as pf:
+        for line in pf:
+            if line.startswith("#chromsize:"):  # check line for chromsize identifier
+                splitline = line.split()
+                if splitline[1] in chrlist:  # if chrom is in list we defined above, add that size to chromsizedict
+                    chromsizedict[splitline[1]] = int(splitline[2])
+                else:  # otherwise skip
+                    continue
+
+            elif line.startswith("#columns:"):  # stop file reading once columns are reached
+                break
+            else:
+                continue
+
+    # create empty adjacency matrix according to binsize
+    # create {chrompos:index} dict where chrompos is str of format "chromosome:bin#" and index is int index of that node
+    startindexdict = {}  # dict for starting starting indices of each chromosome
+    nodenamedict = {}  # dict for mapping node# to node name ("chr#:start-stop")
+    nodecounter = 0
+
+    # get count of all nodes and nodes for each chromosome
+    if verbose:
+        print("getting node counts for each chromosome...")
+    for chr in chrlist:
+         startindexdict[chr] = nodecounter
+         nodenamedict[chr] = []
+         for i in range(0, math.floor(chromsizedict[chr]/binsize)):  # divide chromosome length by binsize to know bin
+            nodecounter = nodecounter + 1  # increment total node counter by one
+            # get name of node ("chr#:start-stop") and add to nodenamedict
+            numchrombins = math.ceil(chromsizedict[chr] / binsize)
+            startpos = i * binsize
+            endpos = (i + 1) * binsize - 1
+            nodename = chr + ":" + str(startpos) + "-" + str(endpos)
+            nodenamedict[chr].append(nodename)
+    if verbose:
+        print(str(nodecounter-1) + " nodes")
+
+    # create contact matrix
+    # create empty ndarray for storing hic contact adjacency matrix
+    contactmatrix = np.ndarray((nodecounter, nodecounter))
+    if verbose:
+        print("populating contact matrix...")
+    with open(pairsfile, "r") as pf:  # parse each line for contact information
+        for line in pf:
+            if line.startswith("#"):  # skip all header lines
+                continue
+            else:
+                chr1 = line.split()[1]
+                pos1 = int(line.split()[2])
+                chr2 = line.split()[3]
+                pos2 = int(line.split()[4])
+
+                try:
+                    chr1bin = math.floor(pos1 / binsize) + startindexdict[chr1]  # matrix index for first contact read
+                    chr2bin = math.floor(pos2 / binsize) + startindexdict[chr2]  # matrix index for second contact read
+                except KeyError as ke:
+                    if verbose:
+                        print(ke)
+                    continue
+
+                contactmatrix[chr1bin, chr2bin] = contactmatrix[chr1bin, chr2bin] + 1
+                contactmatrix[chr2bin, chr1bin] = contactmatrix[chr2bin, chr1bin] + 1  # do both ways so symmetrical mat
+
+    if verbose:
+        print(contactmatrix.shape)
+
+    if outtsv:
+        if verbose:
+            print("saving contact matrix tsv...")
+        np.savetxt(outtsv, contactmatrix)  # save as tsv before graph creation
+
+    # create graph
+    if verbose:
+        print("greating graph vertices...")
+    # add all vertices from indices and give them names
+    g = Graph()
+    vname = g.new_vp("string")
+    for chr in chrlist:
+        for i in range(0, len(nodenamedict[chr])):  # divide chromosome length by binsize to know bin
+            v1 = g.add_vertex()
+            vname[v1] = nodenamedict[chr][i]  # accesses node name from list of names in nodenamedict
+
+    # add all edges using values from contactmatrix
+    if verbose:
+        print("creating graph edges...")
+    contactcount = g.new_ep("int")
+    for i in range(0,nodecounter):
+        for j in range(i, nodecounter):  # only traverse the upper triangle of matrix
+            if contactmatrix[i, j] > 0:
+                v1 = g.vertex(i)
+                v2 = g.vertex(j)
+                e1 = g.add_edge(v1, v2)
+                contactcount[e1] = contactmatrix[i, j]
+
+    # make name and contact graph properties internal
+    if verbose:
+        print("saving graph file...")
+    g.vp["vname"] = vname
+    g.ep["raw_contacts"] = contactcount
+    g.ep["weight"] = contactcount  # also save as weight property for robustness/compatability
+    # save graph
+    g.save(outfile)
+
+
+# uses the fanc api to retrieve TADs
+def sam_to_hic(sam1, sam2, outname, outfolder=".", genomefile="hg38.fa", restriction_enzyme="HindIII", nthreads=1):
+    # load and sort sam files
+    #s1 = fanc.load(sam1)
+    #s2 = fanc.load(sam2)
+    sorted_s1 = sort_natural_sam(sam1)
+    sorted_s2 = sort_natural_sam(sam2)
+
+    # load genome regions from genome fasta
+    fragments = genome_regions(genomefile, restriction_enzyme=restriction_enzyme)
+
+    # filter reads
+    quality_filter = QualityFilter(30, mask='MAPQ')
+    uniqueness_filter = UniquenessFilter(strict=True, mask='unique')
+
+    # generate pairs
+    pairs_folder = os.mkdir(os.path.join(outfolder, 'pairs'))
+    pairsname = outname + ".pairs"
+    pairs = generate_pairs(sorted_s1, sorted_s2, fragments,
+                           read_filters=(quality_filter, uniqueness_filter),
+                           output_file=os.path.join(pairs_folder, pairsname),
+                           check_sorted=True, threads=nthreads)
+
+    # filter pairs
+    sl_filter = SelfLigationFilter(mask='self-ligation')
+    pairs.filter(sl_filter)
+
+    # obtain hic
+    hic_folder = os.mkdir(os.path.join(outfolder, 'hic'))
+    hicname = outname + ".hic"
+    hic_file = os.path.join(hic_folder, hicname)
+    hic = pairs.to_hic(file_name=hic_file)
+
+    # filter hic
+    lc_filter = LowCoverageFilter(binned_hic, rel_cutoff=0.2)  # filter out low coverage contacts
+    dg_filter = DiagonalFilter(binned_hic)  # set diagonal to 0
+    binned_hic.filter(lc_filter)
+    binned_hic.filter(dg_filter)
+    binned_hic.run_queued_filters()
+
+    # ICE balance
+    ice_balancing(binned_hic)
+
+
+# use hic file from fanc to retrieve TADs
+def insulations_from_hic(hicfile, outfolder=".", window=[100000], cut=[0.02],
+                         insulations_prefix="FANCregionsTADs"):
+
+    # make output directory
+    if not os.path.exists(outfolder):
+        os.makedirs(outfolder)
+
+    tables.file._open_files.close_all()  # force close all open hdf5 files
+
+    hic = fanc.load(hicfile)
+    insulation_outfile = insulations_prefix + ".insulations"
+    insulation_outfile = os.path.join(outfolder, insulation_outfile)
+    insulation = fanc.InsulationScores.from_hic(hic, window, file_name=insulation_outfile)
+
+    for winsize in window:
+        for cutsize in cut:
+            boundaries = fanc.Boundaries.from_insulation_score(insulation, window_size=winsize, min_score=cutsize)
+            cutstring = str(cutsize).replace(".", "pt")
+            outbed = insulations_prefix + "_" + cutstring + "Cutoff_" + str(window) + "WINDOW.bed"
+            outbedpath = os.path.join(outfolder, outbed)
+            boundaries.to_bed(outbedpath)
+
+
 def check_contact(binlist, newchrom, newbin):  # listofchromatin contacts from SAMtoGraph,
     contactflag = 0  # flag raised if adjacency is already in list, so it is not appended
 
@@ -494,6 +687,81 @@ def adjlist_file_to_graphml(adjlistfile, outfile="out.graphml"):
     g.save(outfile)
 
 
+# creates an edgelist from a .hic file to later be converted into a graph format (saves memory)
+def edgelist_from_hic(hicfile, outfile, binsize=100000, norm="NONE", contact_type="oe"):
+
+    hic = hicstraw.HiCFile(hicfile)
+    chrom_list = []
+
+    for chrom in hic.getChromosomes():
+      chrom_list.append(chrom.name)
+
+    # matrix_object = hic.getMatrixZoomData('chr1', 'chr2', "observed", "NONE", "BP", 250000)  # alt way of getting contacts
+    # print(matrix_object)
+
+    with open(outfile, "w") as f:
+        for first_chrom in tqdm(chrom_list, total=len(chrom_list)):
+            if first_chrom != "All":
+                for second_chrom in chrom_list:
+                    if second_chrom != "All":
+                        result = hicstraw.straw(contact_type, norm, hicfile, first_chrom, second_chrom, 'BP', binsize)
+                        for i in range(len(result)):
+                            # v1 = first_chrom + ":" + str(int(int(result[i].binX) / binsize))
+                            # v2 = second_chrom + ":" + str(int(int(result[i].binY) / binsize))
+                            v1 = first_chrom + ":" + str(int(int(result[i].binX)))
+                            v2 = second_chrom + ":" + str(int(int(result[i].binY)))
+                            f.write("{0}\t{1}\t{2}\n".format(v1, v2, result[i].counts))
+
+
+# reads edgelist .tsv file from edgelist_from_hic() and converts it into a .gt graph file
+def graph_from_hic_edgelist(edgelist_file, outfile, interchrom_only=False):
+
+    g = Graph(directed=False)
+    weight = g.new_edge_property("double")  # ep map for edge weight
+    g.edge_properties["weight"] = weight  # make weight an internal property
+    edge_list = []
+    vname_index_dict = {}
+    index_counter = 0
+
+    # count lines in file
+    with open(edgelist_file, "rb") as f:
+        num_lines = sum(1 for _ in f)
+
+    with open(edgelist_file, "r") as f:
+        for line in tqdm(f, total=num_lines):
+            v1str, v2str, wstr = line.split("\t")
+            if interchrom_only:
+                if v1str.split(":")[0] == v2str.split(":")[0]:
+                    continue
+            if v1str not in vname_index_dict.keys():
+                vname_index_dict[v1str] = index_counter
+                index_counter = index_counter + 1
+            if v2str not in vname_index_dict.keys():
+                vname_index_dict[v2str] = index_counter
+                index_counter = index_counter + 1
+            v1 = vname_index_dict[v1str]
+            v2 = vname_index_dict[v2str]
+
+            e = g.add_edge(v1, v2)
+            g.ep.weight[e] = float(wstr)
+
+            # edge_list.append((v1, v2, float(wstr)))
+        # g.add_edge_list(edge_list, eprops=weight)
+
+        print("Hoi!")
+        g.save(outfile)
+        print("Hoi!")
+    # label all vertices with genome bin ids
+    vname = g.new_vertex_property("string")  # vp map for node names (chromosome-bin pairs)
+    for i in vname_index_dict.keys():
+        vname[vname_index_dict[i]] = i
+
+    g.vertex_properties["vname"] = vname
+    print("Hoi!")
+    g.save(outfile)
+    print("Hoi!")
+
+
 # function for retrieving all keys with a given value
 def get_keys_by_value(adict, value):
     keylist = []
@@ -506,7 +774,196 @@ def get_keys_by_value(adict, value):
 
 
 # annotates a given hic network with genes and go terms found in gencodefile and mapfile respectively
-def genes_go_annotate(graphmlfile, mapfile="HUMAN_9606_idmapping_selected.tsv", gencodefile="gencode_pcgenes.csv",
+def genes_go_annotate(graphfile, mapfile="HUMAN_9606_idmapping_selected.tsv", gencodefile="gencode_pcgenes.csv",
+                          binsize=250000, outfile="annotatedgonet.graphml", go_obo="go-basic.obo", binfile=None):
+    start_time = time.time()
+
+    go = obo_parser.GODag(go_obo)  # initialize go file
+
+    gencode = pd.read_csv(gencodefile)  # load gencode table
+    mapping = pd.read_csv(mapfile, sep='\t')  # load mapping table
+
+    # create attribute dictionaries, dict name will be attribute name in graph
+    goterms = {}  # key is node name (chr[#]:[bin]), value is list of goterms
+    genes = {}  # key is node name (chr[#]:[bin]), value is list of genes
+
+    g = load_graph(graphfile)
+
+    try:
+        if binfile is None:
+            # create new vname prop to match old style (chr#:chromnodenumber vs chr#:startpos-endpos)
+            newvname = g.new_vertex_property("string")
+            for v in g.vertices():
+                vn = g.vp.vname[v]
+                chrom = vn.split(":")[0]
+                startpos = int(vn.split(":")[1].split("-")[0])
+                newvname[v] = chrom + ":" + str(int(startpos/binsize))
+                print(newvname[v])
+
+            # for each gene, take centroid between start and end pos, then convert pos to bin. annotate that bin
+            print("creating gene annotations...")
+            print("--- %s seconds since start ---" % (time.time() - start_time))
+            for index, row in gencode.iterrows():
+                chrom = row['seqid']
+                startpos = int(row['start'])
+                endpos = int(row['end'])
+                centroid = int(startpos + endpos / 2)
+                centrebin = int(centroid / binsize)
+
+                # for each node to be annotated, check if key exists, then create/append new gene as necessary
+                nodename = chrom + ':' + str(centrebin)
+                if nodename in genes:  # if key already exists, append new gene
+                    genes[nodename].append(row['id'])
+                else:  # else make new gene list that contains gene
+                    genes[nodename] = [row['id']]
+
+        else:  # if binfile is included, use that (should be bed format chr#\wstart\wend)
+            # for each bin, take centroid between start and end pos, then convert pos to bin. annotate that bin
+            print("creating gene annotations...")
+            print("--- %s seconds since start ---" % (time.time() - start_time))
+
+            # make a dict for bin ranges
+            bindict = {"chr1": [], "chr2": [], "chr3": [], "chr4": [], "chr5": [], "chr6": [], "chr7": [], "chr8": [],
+                       "chr9": [], "chr10": [], "chr11": [], "chr12": [], "chr13": [], "chr14": [], "chr15": [],
+                       "chr16": [],
+                       "chr17": [], "chr18": [], "chr19": [], "chr20": [], "chr21": [], "chr22": [], "chrX": [],
+                       "chrY": [],
+                       "chrM": []}
+            # populate it with bin start and end positions
+            f = open(binfile, "r")
+            for line in f:
+                chrom, startpos, endpos = line.split()
+                binbounds = str(startpos) + "-" + str(endpos)
+                bindict[chrom].append(binbounds)
+            f.close()
+
+            # iterate through all protein coding genes and add them to appropriate bins
+            for index, row in gencode.iterrows():
+                chrom = row['seqid']
+                startpos = int(row['start'])
+                endpos = int(row['end'])
+                centroid = int(startpos + endpos / 2)
+                genename = row['id']
+
+                indexcounter = 0  # counts iters to keep track of bin index, which is used in vname ("[chr]:[bindex]")
+                for whichbin in bindict[chrom]:
+                    binstart, binend = whichbin.split("-")  # get bin start and end positions from name
+                    if int(binstart) <= centroid <= int(binend):  # if centroid is in bin
+                        nodename = chrom + ':' + str(indexcounter)  # nodename set to match vname
+                        if nodename in genes:  # if key already exists, append new gene
+                            genes[nodename] = genes[nodename] + [genename]
+                        else:  # else make new gene list that contains gene
+                            genes[nodename] = [genename]
+                    indexcounter = indexcounter + 1  # increments index
+
+        # for each node, for each gene, add associated GO terms to new dictionary with node as key, GO term as value
+        print("creating GO annotations...")
+        print("--- %s seconds since start ---" % (time.time() - start_time))
+        for ind, ro in tqdm(mapping.iterrows()):  # iterate through mapping table
+            ids = str(ro.Ensembl)  # split multiple ids into individual ones
+            ids = ids.split("; ")
+            for emblid in ids:  # iterate through those ensembl ids
+                keys = get_keys_by_value(genes, emblid)  # get all nodes with that gene
+                for i in keys:  # iterate through that
+                    termstring = str(ro.GO)
+                    terms = termstring.split("; ")  # coerce string (list of go terms) to list
+                    if i not in goterms:  # if no go terms yet, initialize list
+                        goterms[i] = terms
+                    else:  # else append to list
+                        goterms[i] = goterms[i] + terms
+
+        # for each node, for each GO term add all parent terms to dictionary
+        print("adding parent GO terms...")
+        print("--- %s seconds since start ---" % (time.time() - start_time))
+
+        for node in tqdm(goterms.keys()):
+            try:
+                ogterms = goterms[node]  # original list of terms
+                if 'nan' in ogterms:
+                    ogterms.remove('nan')  # remove NaNs
+                allterms = ogterms  # list for all terms to be added to, starting with oglist
+                for term in ogterms:
+                    if term != 'nan':  # skip NaNs
+                        rec = go[term]
+                        parents = list(rec.get_all_parents())
+                        allterms = allterms + parents
+                allterms = list(set(allterms))  # removes duplicates from list
+                goterms[node] = allterms
+            except KeyError as keyerror:
+                print("keyerror: ")
+                print(keyerror)  # prints GOTERMS not found in file
+
+            except TypeError:  # ignore nans if they still exist
+                pass
+
+        print("adding annotations to graph...")
+        print("--- %s seconds since start ---" % (time.time() - start_time))
+        # initialize new vertex property objects
+        geneprop = g.new_vertex_property("vector<string>")
+        goprop = g.new_vertex_property("vector<string>")
+
+        if binfile is None:
+            x=0  # TODO remove
+            # loop iterates through all gene annotations and adds them to geneprop
+            for k in genes.keys():
+                try:
+                    v = g.vertex_index[find_vertex(g, newvname, str(k))[0]]  # finds vertex index from vertex name (e.g."chr11:23"->5621)
+                    geneprop[v] = genes[k]
+                except IndexError:
+                    x = x+1  # REMOVE
+                    # TODO it might be bad to ignore empty nodes. Should add missing nodes to the graph? how to connect?
+                    print("no available vertex for " + str(k) + ". skipping...")
+                    print(newvname[g.vertex(x)])  # REMOVE
+
+            # loop iterates through all go annotations and adds them to goprop
+            for k in goterms.keys():
+                try:
+                    v = g.vertex_index[find_vertex(g, newvname, str(k))[
+                        0]]  # finds vertex index from vertex name (e.g."chr11:23"->5621)
+                    goprop[v] = goterms[k]
+                except IndexError:
+                    # TODO it might be bad to ignore empty nodes. Should add missing nodes to the graph? how to connect?
+                    print("no available vertex for " + str(k) + ". skipping...")
+
+        else:
+            # loop iterates through all gene annotations and adds them to geneprop
+            for k in genes.keys():
+                try:
+                    v = g.vertex_index[find_vertex(g, g.vp["vname"], str(k))[
+                        0]]  # finds vertex index from vertex name (e.g."chr11:23"->5621)
+                    geneprop[v] = genes[k]
+                except IndexError:
+                    # TODO it might be bad to ignore empty nodes. Should add missing nodes to the graph? how to connect?
+                    print("no available vertex for " + str(k) + ". skipping...")
+
+            # loop iterates through all go annotations and adds them to goprop
+            for k in goterms.keys():
+                try:
+                    v = g.vertex_index[find_vertex(g, g.vp["vname"], str(k))[
+                        0]]  # finds vertex index from vertex name (e.g."chr11:23"->5621)
+                    goprop[v] = goterms[k]
+                except IndexError:
+                    # TODO it might be bad to ignore empty nodes. Should add missing nodes to the graph? how to connect?
+                    print("no available vertex for " + str(k) + ". skipping...")
+
+        # make property maps internal
+        g.vertex_properties["genes"] = geneprop  # networkx naming convention kept for back compatibility
+        g.vertex_properties["goterms"] = goprop  # networkx naming convention kept for back compatibility
+
+        print("writing graph to file...")
+        print("--- %s seconds since start ---" % (time.time() - start_time))
+        g.save(outfile)
+
+    except MemoryError as memerror:
+        print(memerror)
+
+    print("Annotated graph saved as " + outfile)
+    print("--- %s seconds since start ---" % (time.time() - start_time))
+
+
+# annotates a given hic network with genes and go terms found in gencodefile and mapfile respectively
+# DEPRECATED due to new way of using vname for node position
+def genes_go_annotate_old(graphfile, mapfile="HUMAN_9606_idmapping_selected.tsv", gencodefile="gencode_pcgenes.csv",
                       m=40000, outfile="annotatedgonet.graphml", go_obo="go-basic.obo", binfile=None):
 
     start_time = time.time()
@@ -620,7 +1077,7 @@ def genes_go_annotate(graphmlfile, mapfile="HUMAN_9606_idmapping_selected.tsv", 
 
         print("adding annotations to graph...")
         print("--- %s seconds since start ---" % (time.time() - start_time))
-        g = load_graph(graphmlfile)
+        g = load_graph(graphfile)
         # initialize new vertex property objects
         geneprop = g.new_vertex_property("vector<string>")
         goprop = g.new_vertex_property("vector<string>")
@@ -664,6 +1121,7 @@ def reactome_annotate(graph, mapfile="Ensembl2Reactome_All_Levels.txt", outfile=
 
     # read lines and append to listoflists
     with open(mapfile, "r") as f:
+
         for line in f.readlines():
             splitline = line.split(sep="\t")
             splitline[-1] = splitline[-1][:-1]  # remove endline character
@@ -739,8 +1197,54 @@ def parse_gff3(infile, outfile='./gencode_pcgenes.csv'):
     gencode.to_csv(outfile)
 
 
-# writes a weighted adjacency list in COO (sparse matrix) format
-def output_coo(graph, outfile="graph.coo"):
+
+# first though, this function makes the COO from a graph
+def make_graph_coo(graph, outfile="graphCOO.tsv"):
+
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+
+    f = open(outfile, "w")  # TODO name this properly? or delete after running?
+
+    # get edgelist
+    # convert to COO and store in file
+    for s, t, w in g.iter_edges([g.ep.weight]):  # source, target, weight
+        f.write(str(s) + " " + str(t) + " " + str(w) + "\n")
+    f.close()
+
+
+def read_edge_list(file_path):
+    """
+    Reads an edge list from a TSV file and converts it into a sparse matrix.
+
+    Parameters:
+    - file_path (str): Path to the TSV file containing the edge list.
+
+    Returns:
+    - scipy.sparse.coo_matrix: Sparse matrix representation of the edge list.
+    """
+    df = pd.read_csv(file_path, sep='\t')
+    sources = df['source']
+    targets = df['target']
+    weights = df['weight']
+
+    # Convert sources and targets to categorical types for consistent indexing
+    sources = pd.Categorical(sources)
+    targets = pd.Categorical(targets)
+
+    # Create a sparse matrix
+    matrix = coo_matrix((weights, (sources.codes, targets.codes)))
+
+    return matrix
+
+
+# filters out spurious contacts before normalization
+def prenorm_filter(graph, outfile, min_contacts=2):
     # load graph
     if type(graph) == str:
         g = load_graph(graph)
@@ -750,61 +1254,66 @@ def output_coo(graph, outfile="graph.coo"):
         print(
             "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
 
-    f = open(outfile, "w")
+    edges_to_remove = []
+    for e in g.edges():
+        if g.ep.weight[e] < min_contacts:
+            edges_to_remove.append(e)
 
-    # get edgelist
-    # convert to COO and store in file
-    for s, t, w in g.iter_edges([g.ep.weight]):  # source, target, weight
-        f.write(str(s) + " " + str(t) + " " + str(w) + "\n")
-    f.close()
+    for e in edges_to_remove:
+        g.remove_edge(e)
 
-
-# performs sinkhorn-knopp balancing on a preconstructed chromatin conformation graph
-# deprecated
-# def skbalance(graphmlfile, outfile="normed.graphml"):
-#
-#     g = nx.read_graphml(graphmlfile)  # read in graphml
-#
-#     newg = nx.to_pandas_adjacency(g)  # convert to adjacency matrix
-#     sk = skp.SinkhornKnopp()
-#     normg = sk.fit(newg)  # run balancing
-#     normg = pd.DataFrame(normg, index=newg.index, columns=newg.columns)  # convert back to dataframe
-#     normg = nx.from_pandas_adjacency(normg)  # import back to networkx
-#     nx.write_graphml(normg, outfile)  # write back to gml
+    g.save(outfile)
 
 
-# performs Knight-Ruiz balancing on a preconstructed chromatin conformation graph (faster than skbalance)
-# can take either graphml or gt files
-def kr_balance(graph, resolution, outfile="normed.graphml"):
-
+# extracts the largest connected component from the graph and saves it as a new file
+def save_largest_component_graph(graph, outfile="graphLCC.gt"):
     # load graph
     if type(graph) == str:
         g = load_graph(graph)
     elif type(graph) == Graph:
         g = graph
     else:
-        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
 
-    f = open("tempCOOfile.txt", "w")  # TODO name this properly? or delete after running?
+    fg = extract_largest_component(g, prune=True)
 
-    # get edgelist
-    # convert to COO and store in file
-    for s, t, w in g.iter_edges([g.ep.weight]):  # source, target, weight
-        f.write(str(s) + " " + str(t) + " " + str(w) + "\n")
-    f.close()
+    fg.save(outfile)
 
-    # do KR normalization
-    del g  # clear up memory for normalization
-    cooReader = gmlib.importer.CooMatrixHandler("tempCOOfile.txt", resolution=resolution, coordinate='index')  # import and convert COO edgelist
-    cooReader.save_ccmaps('tempccmap.ccmap', xlabels="IndexPosition")  # TODO name this properly? or delete after running?
-    del cooReader  # Delete object and generated any temporary files
-    gmlib.normalizer.normalizeCCMapByKR('tempccmap.ccmap', outFile='normedccmap.ccmap', memory='RAM')
 
-    # convert back to edgelist?
-    ccmap = gmlib.ccmap.load_ccmap('normedccmap.ccmap')
-    gmlib.ccmap.export_cmap(ccmap, "normedCOO.txt", doNotWriteZeros=True)
-    del ccmap
+# performs ICE normalization (imakaev et al.) on COO matrix
+def ice_balance(infile, outfile):
+    # Load data from file
+    data = pd.read_csv(infile, sep=' ', header=None, names=['source', 'target', 'weight'],
+                       dtype = {'source': np.int64, 'target': np.int64, 'weight': np.float128})
 
+    # Create sparse matrix, concatenating with reversed ro/col to ensure symmetrical
+    row = np.concatenate((data['source'].values, data['target'].values))
+    col = np.concatenate((data['target'].values, data['source'].values))
+    values = np.concatenate((data['weight'].values, data['weight'].values))
+    n = max(np.max(row), np.max(col)) + 1  # Assuming 0-based index, adjust accordingly
+    mat = coo_matrix((values, (row, col)), shape=(n, n))
+
+    # do ice
+    normed_mat = normalization.ICE_normalization(mat).toarray()
+    del mat
+    print("normalization done. Writing to file...")
+
+    tril_normed_mat = np.tril(normed_mat, k=-1)  # get triangular matrix without the main diagonal
+    del normed_mat
+
+    writelist = []
+    sources, targets = tril_normed_mat.nonzero()
+    for src, tgt in tqdm(zip(sources.tolist(), targets.tolist()), total=len(sources)):
+        writelist.append(str(src) + " " + str(tgt) + " " + str(tril_normed_mat[src, tgt]) + "\n")
+
+    with open(outfile, "w") as f:
+        f.writelines(writelist)
+
+
+# updates edgeweights from a COO file. Mostly for use with ice_balance() or other normalization methods
+# actually creates a new graph rather than updating old one, as updating turns out to be very slow
+def update_weights_from_coo(graph, coo, outgraph):
     # update edge weights with normalized values
     # load graph
     if type(graph) == str:
@@ -814,27 +1323,74 @@ def kr_balance(graph, resolution, outfile="normed.graphml"):
     else:
         print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
 
-    f = open("normedCOO.txt", "r")  # open normalized COO for reading
+    # create new graph with vertices from original graph
+    g2 = Graph(directed=False)
+    g2vname = g2.new_vertex_property("string")
+    for v in g.vertices():
+        v1 = g2.add_vertex()
+        g2vname[v1] = g.vp.vname[v]  # copies vname (str chromosome position) to copied vertex in new graph
+    g2.vp["vname"] = g2vname
+    print("Vertices added to new graph")
 
-    # make new edge weight dict to become new EdgePropertyMap
-    eweight_dict = g.new_edge_property("double")
-    for line in f:
-        splitline = line.split()
-        thisedge = g.edge(int(splitline[0]), int(splitline[1]))
-        eweight_dict[thisedge] = float(splitline[2])  # add new weight to dict
+    eweight_dict = g2.new_edge_property("double")
+    # draw edges based on new weights
+    with open(coo, "r") as cf:
+        lc = len(cf.readlines())
+    with open(coo, "r") as cf:
+        for line in tqdm(cf, total=lc):
+            splitline = line.split()
+            src = int(splitline[0])
+            tgt = int(splitline[1])
+            val = float(splitline[2])
 
-    # make new edge map internal, replacing old weight property
-    g.edge_properties["weight"] = eweight_dict
+            e1 = g2.add_edge(g2.vertex(src), g2.vertex(tgt))
+            eweight_dict[e1] = val
 
+    g2.ep["weight"] = eweight_dict  # make weight property internal
+
+    # copy mods graph property
+    try:
+        g2.gp["mods"] = g.gp.mods
+    except ValueError:
+        print("Could not add mods graph property to updated graph")
     # write new graph file
-    g.save(outfile)
-    # remove temp files
-    os.remove("tempCOOfile.txt")
-    os.remove("normedCOO.txt")
+    g2.save(outgraph)
+
+
+def remove_self_edges(graph, outgraph):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+
+    vcount = count_vertices(g)
+    g.set_fast_edge_removal()
+
+    # create list of edge tuples for all adges with identical source and target vertices
+    sedgelist = [(x, x) for x in np.arange(0,vcount)]
+
+    for s,t in sedgelist:
+        sedge = g.edge(g.vertex(s),g.vertex(t))
+        if not isinstance(sedge, type(None)):
+            g.remove_edge(sedge)
+
+    # add diagonal removal to list of mods
+    try:
+        g.gp.mods.append("Self-edges removed")
+    except AttributeError:
+        mods = g.new_gp("vector<string>")
+        g.gp["mods"] = mods
+        g.gp.mods.append("Self-edges removed")
+
+    g.save(outgraph)
 
 
 # make a dictionary of 'GOterm': [nodes with that term]
-def make_go_dict(graph, prop="goterms"):
+def make_go_dict(graph, prop="goterms", writefile=None):
     godict = {}  # initialize dict
     # load graph
     if type(graph) == str:
@@ -849,12 +1405,7 @@ def make_go_dict(graph, prop="goterms"):
             terms = g.vp.goterms[v]
         elif prop == "reactomepathways":
             terms = g.vp.reactomepathways[v]
-        # clean up string before splitting into list (deprecated from old networkx method)
-        # gostring = gostring.replace("\'", "")
-        # gostring = gostring.replace(",", "")
-        # gostring = gostring.replace("[", "")
-        # gostring = gostring.replace("]", "")
-        # terms = list(set(gostring.split()))  # TODO why are redundant vertices being added to the list?
+
         try:
             for term in terms:  # iterate through terms
                 if term in godict:
@@ -864,7 +1415,33 @@ def make_go_dict(graph, prop="goterms"):
         except KeyError as keyerror:
             pass
     print(prop + " dictionary created")
+
+    if writefile is not None:  # write to named file if requested
+        with open(writefile, "w") as f:
+            for k in godict.keys():
+                writestring = str(k) + " " + " ".join([str(x) for x in godict[k]]) + "\n"
+                f.write(writestring)
+
     return godict
+
+
+# writes go dict to file from annotated graph
+def write_go_dict(graph, outfile):
+    # parse graph input
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+
+    #write to file
+    with open(outfile, "w") as f:
+        godict = make_go_dict(g)
+
+        for k in godict.keys():
+            writestring = str(k) + " " + " ".join([str(x) for x in godict[k]]) + "\n"
+            f.write(writestring)
 
 
 # make a histogram where y is number of GOTERMs found on x number of nodes
@@ -883,25 +1460,10 @@ def plot_goterms_per_node_histogram(adict, outfile="GOhistogram.pdf", xlim=250, 
     plt.ylim(0, ylim)
     plt.show()
     plt.savefig(outfile, bbox_inches='tight')
+    plt.close()
 
     for item, value in mydict.items():
         print(item, ":", value)
-
-
-# creates a nodelist and edgelist for parallelization of dijkstra
-# deprecated
-# def makenodesedgeslists(graphmlfile, nodesfile="hicGraphNodes.txt", edgesfile="hicGraphEdges.csv"):
-#     g = nx.read_graphml(graphmlfile)
-#     e = list(g.edges.data('weight', default=0))
-#     v = list(g.nodes(data=False))
-#
-#     with open(nodesfile, 'w+') as f1:  # write nodes to file
-#         for item in v:
-#             f1.write(str(item) + "\n")
-#
-#     with open(edgesfile, 'w+') as f2:  # write edges to file
-#         writer = csv.writer(f2)
-#         writer.writerows(e)
 
 
 # update all weights in graphs so that lower weight = closer proximity so dijkstra does what we want
@@ -921,6 +1483,131 @@ def invert_weights(graphfile, outfile="inverted.graphml"):
     g.ep["weight"] = newweights  # overwrite weight vp with new weights and make internal before saving
 
     g.save(outfile)
+
+
+# for ICE normalization, scale then invert the weights
+def invert_scale_weights(graphfile, wannotation="weight", outfile="invertScaled.graphml"):
+    g = load_graph(graphfile)
+
+    if wannotation in ["weight", "raw_weight"]:
+        newweights = g.new_edge_property("double")  # initialize new property map for updated edge weights
+        oldweights = g.ep[wannotation]  # store old weight property map for posterity
+
+        # Scale weights to a range [0, 1]
+        if np.any(0 > oldweights.a) or np.any(oldweights.a > 1):  # only apply scaling if weights are not already in range
+            owmax = np.max(oldweights.a)
+            owmin = np.min(oldweights.a)
+            scaledat = (oldweights.a - owmin) / (owmax - owmin)
+
+            for e, sw in zip(g.edges(), scaledat):
+                newweights[e] = 1 - sw
+
+            g.ep["weight"] = newweights  # overwrite weight vp with new weights and make internal before saving
+            g.ep["raw_weight"] = oldweights
+
+            g.save(outfile)
+
+        else:
+            print("already scaled between 0 and 1")
+
+    else:
+        print("bad weight annotation")
+
+
+# just do 1/x for ICE normalized values?
+def simple_invert_weights(graphfile, wannotation="weight", outfile="modified.graphml", eps=0.0000001, addone=True):
+    g = load_graph(graphfile)
+
+    if wannotation in ["weight", "raw_weight"]:
+        newweights = g.new_edge_property("double")  # initialize new property map for updated edge weights
+        oldweights = g.ep[wannotation]  # store old weight property map for posterity
+
+        if addone:  # add 1 to ensure there are no 0-1 weights before inverting
+            for e, ow in zip(g.edges(), oldweights.a):
+                ow = ow + 1
+                newweights[e] = 1/ow
+
+        else:  # if option not selected still add some small epsilon to avoid divide by zero errors
+            for e, ow in zip(g.edges(), oldweights.a):
+                if ow != 0:
+                    newweights[e] = 1/ow
+                else:
+                    ow = ow + eps
+                    newweights[e] = 1 / ow
+
+        g.ep["weight"] = newweights  # overwrite weight vp with new weights and make internal before saving
+        g.ep["raw_weight"] = oldweights
+
+    else:
+        print("Invalid weight annotation. You must choose either \"weight\" or \"raw_weight\".")
+
+    # add modification to mods list graph property
+    try:
+        g.gp.mods.append("Annotated with genes")
+        g.gp.mods.append("Annotated with goterms")
+    except AttributeError:
+        mods = g.new_gp("vector<string>")
+        g.gp["mods"] = mods
+        g.gp.mods.append("Annotated with genes")
+        g.gp.mods.append("Annotated with goterms")
+    g.save(outfile)
+
+
+# update all weights in graphs so that lower weight = closer proximity so dijkstra does what we want
+# old version for graphs where the weight was previously inverted
+def modify_weights(graphfile, wannotation="weight", outfile="modified.graphml"):
+    g = load_graph(graphfile)
+
+    if wannotation in ["weight", "raw_weight"]:
+        newweights = g.new_edge_property("double")  # initialize new property map for updated edge weights
+        oldweights = g.ep[wannotation]  # store old weight property map for posterity
+
+        # Normalize weights to a range [0, 1]
+        maxdenom = max(1/(1-oldweights.a))
+        print(maxdenom)
+        wmax = max(oldweights.a)  # for skipping this divide by zero error during transformation
+        print(wmax)
+
+        for e, ow in zip(g.edges(), oldweights.a):
+            if ow == wmax:
+                newweights[e] = float('inf')
+            else:
+                newweights[e] = 1/-np.log10((1/(1-ow))/maxdenom)
+
+        # replace infinite values with max weight
+        inf_indices = np.where(np.isinf(newweights.a))[0]
+        inf_edges = [edge for i, edge in enumerate(g.edges()) if i in inf_indices]
+        for e in inf_edges:
+            newweights[e] = max(newweights.a[np.where(np.isfinite(newweights.a))])
+
+        # remove after troubleshooting
+        print("new weights stats post inf removal")
+        print("max: " + str(max(newweights.a)))
+        print("med: " + str(np.median(newweights.a)))
+        print("min: " + str(min(newweights.a)))
+        print("has inf? " + str(np.any(np.isinf(newweights.a))))
+        print("has nan? " + str(np.any(np.isnan(newweights.a))))
+
+        g.ep["weight"] = newweights  # overwrite weight vp with new weights and make internal before saving
+        g.ep["raw_weight"] = oldweights
+
+    else:
+        print("Invalid weight annotation. You must choose either \"weight\" or \"raw_weight\".")
+
+    g.save(outfile)
+
+
+# modify edgeweights that have been transformed according to method in [upcoming paper]
+def modify_weights_icemod(graphfile, wannotation="weight", outfile="modified.graphml"):
+
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+    g.save(outfile, fmt="gt")
 
 
 # converts graphml to gt for faster opening in graph tool
@@ -1084,15 +1771,14 @@ def get_random_tptpd(distarray, samplevec, vlength, tpthresh=0.2):
 
 # generate a vector containing the TPD distribution for a given number of vertices (vlength) multiple times
 # vlengths can either be an int or a list of ints
-def montecarlo_sample_tpds(distmatrix, vlengths, graph, prop="goterms", m=1000000, metric="tpd",
-                           ncores=1, outfile=None, tpthresh=0.2, sampling="weighted"):
-
+def montecarlo_sample_tpds(distmatrix, vlengths, graph, prop="goterms", m=1000000,
+                           ncores=1, outfile=None, sampling="weighted", approx_after=50000,
+                           plot_distributions=False, plot_prefix="distribution_comparison", plot_dir="KDEplots/"):
     start = timeit.default_timer()
 
-    if type(vlengths) == int:  # if only one val given for vlengths, convert to iterable (list)
+    if isinstance(vlengths, int):
         vlengths = [vlengths]
 
-    # initialize dict with empty lists for appending of sample tpds
     tpddict = {}
     for i in vlengths:
         tpddict[i] = []
@@ -1100,11 +1786,11 @@ def montecarlo_sample_tpds(distmatrix, vlengths, graph, prop="goterms", m=100000
     # get weighted list(vector) of nodes for sampling from
     if sampling == "weighted":  # do weighted sampling
         svec = get_sampling_vector(graph, prop=prop)
-    else:  # don't do unweighted sampling
+    else:  # don't do weighted sampling
         # load graph
-        if type(graph) == str:
+        if isinstance(graph, str):
             g = load_graph(graph)
-        elif type(graph) == Graph:
+        elif isinstance(graph, Graph):
             g = graph
         else:
             print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
@@ -1114,54 +1800,99 @@ def montecarlo_sample_tpds(distmatrix, vlengths, graph, prop="goterms", m=100000
     distarray = load_dist_matrix(distmatrix)
 
     print("array created")
-    stop = timeit.default_timer()  # Timer Block
-    print('Time: ', stop - start)  # Timer Block
+    stop = timeit.default_timer()
+    print('Time: ', stop - start)
 
-    # perform appropriate sampling based on clustering measure selected (tpd or tptpd)
-    if metric == "tpd":
-        # Perform MC sampling for each vlength. Sampling is done in parallel.
-        for numv in vlengths:  # for each vlength, calculate sample dist in parallel
-            pbardescr = str("k = " + str(numv))
-            pbar = tqdm(total=m, desc=pbardescr)  # set a progress bar to monitor progress
-            with concurrent.futures.ThreadPoolExecutor(max_workers=ncores) as executor:
-                futuretpd = {executor.submit(get_random_tpd, distarray, svec, numv): i for i in range(m)}
-                for future in concurrent.futures.as_completed(futuretpd):
-                    tpddict[numv].append(future.result())
-                    pbar.update()  # update progress bar for each future
+    for numv in vlengths:
+        pbardescr = str("k = " + str(numv))
+        pbar = tqdm(total=m, desc=pbardescr)
+        actual_samples = min(approx_after, m)
+        with concurrent.futures.ThreadPoolExecutor(max_workers=ncores) as executor:
+            futuretpd = {executor.submit(get_random_tpd, distarray, svec, numv): i for i in range(actual_samples)}
+            for future in concurrent.futures.as_completed(futuretpd):
+                tpddict[numv].append(future.result())
+                pbar.update()
 
-            printstring = ','.join(map(str, tpddict[numv]))
-            if outfile is None:
-                print("%s,%s\n" % (numv, printstring))
+        # Coerce to numeric and clean data
+        coerced_clean_data = []
+        for val in tpddict[numv]:
+            try:
+                numeric_val = float(val)
+                if np.isfinite(numeric_val):
+                    coerced_clean_data.append(numeric_val)
+            except (ValueError, TypeError):
+                continue
+
+        if len(coerced_clean_data) < len(tpddict[numv]):
+            print(f"Warning: Removed {len(tpddict[numv]) - len(coerced_clean_data)} invalid values from the data.")
+
+        # Check if enough data remains for KDE
+        if len(coerced_clean_data) < 2:
+            print(f"Not enough data for KDE. Skipping approximation for {numv} vertices.")
+            continue
+
+        # Approximation phase
+        approx_samples = []
+        if m > approx_after:
+            # split approximated data into 80:20 train/test set to ensure robust accuracy of KS and plots
+            trainsize = int(len(coerced_clean_data)*0.8)
+            train_kde_data = coerced_clean_data[0:trainsize]
+            test_kde_data = coerced_clean_data[trainsize:]
+            #print(train_kde_data)
+            #print(type(train_kde_data[1]))
+            kde = gaussian_kde(train_kde_data)
+            approx_samples = kde.resample(m - approx_after).flatten().tolist()
+            tpddict[numv].extend(approx_samples)
+            dat_range = abs(max(coerced_clean_data) - min(coerced_clean_data))  # range of data for use in plotting
+            dat_buffer = dat_range * 0.05  # a buffer to be added to either side of distribution in pdf plotting
+            dat_space = np.linspace(min(coerced_clean_data) - dat_buffer, max(coerced_clean_data) + dat_buffer, num=100)  # total space of plot
+
+            kde_pdf = kde.evaluate(dat_space)  # get pdf estimate of KDE
+
+            # Plotting phase
+            if plot_distributions:
+                plt.figure(figsize=(10, 6))
+                plt.hist(tpddict[numv][:actual_samples], bins=50, alpha=0.5, density=True, label='Sampled Distribution (test split from 80:20 train/test)')
+                plt.plot(dat_space, kde_pdf, label='KDE PDF')
+                plt.title(f'Distribution Comparison for {numv} Vertices')
+                plt.xlabel('Total Pairwise Distance')
+                plt.ylabel('Probability')
+                plt.legend()
+
+                # Compute KS statistic
+                ks_stat, ks_pval = ks_2samp(test_kde_data, kde_pdf)  # KS test of test data versus generated KDE
+                plt.figtext(0.5, 0.01, f"KS Statistic: {ks_stat:.4f}, P-Value: {ks_pval:.4f}", ha="center", fontsize=12)
+
+
+            # plotting comparison of fit between KDE and sampled distributions
+            if not plot_dir.endswith(r"/"):  # appends / if necessary
+                plot_dir.append(r"/")
+
+            if not os.path.exists(plot_dir):  # checks to see if dir exists, and creates it if it does not
+                os.makedirs(plot_dir)
+                print(f"Directory '{plot_dir}' was created.")
             else:
-                with open(outfile, "a+") as mcf:
-                    mcf.write("%s,%s\n" % (numv, printstring))
-            stop = timeit.default_timer()  # Timer Block
-            print(str(numv) + " completed after " + str(stop - start) + " seconds")
+                print(f"Directory '{plot_dir}' already exists. Saving KDE plots to this directory.")
 
-    elif metric == "tptpd":
-        # Perform MC sampling for each vlength. Sampling is done in parallel.
-        for numv in vlengths:  # for each vlength, calculate sample dist in parallel
-            pbardescr = str("k = " + str(numv))
-            pbar = tqdm(total=m, desc=pbardescr)  # set a progress bar to monitor progress
-            with concurrent.futures.ThreadPoolExecutor(max_workers=ncores) as executor:
-                futuretpd = {executor.submit(get_random_tptpd, distarray, svec, numv, tpthresh=tpthresh): i for i in
-                             range(m)}
-                for future in concurrent.futures.as_completed(futuretpd):
-                    tpddict[numv].append(future.result())
-                    pbar.update()  # update progress bar for each future
+            plot_outfile = plot_dir + plot_prefix + "_" + str(numv) + "nodeKDEvsSampledComparison.png"
+            plt.savefig(plot_outfile)
+            plt.close()
 
-            printstring = ','.join(map(str, tpddict[numv]))
-            if outfile is None:
-                print("%s,%s\n" % (numv, printstring))
-            else:
-                with open(outfile, "a+") as mcf:
-                    mcf.write("%s,%s\n" % (numv, printstring))
-            stop = timeit.default_timer()  # Timer Block
-            print(str(numv) + " completed after " + str(stop - start) + " seconds")
+        # Output results
+        printstring = ','.join(map(str, tpddict[numv]))
+        if outfile is None:
+            print("%s,%s\n" % (numv, printstring))
+        else:
+            with open(outfile, "a+") as mcf:
+                mcf.write("%s,%s\n" % (numv, printstring))
 
-        stop = timeit.default_timer()  # Timer Block
-        print('End time: ', stop - start)  # Timer Block
-        print(tpddict)
+        stop = timeit.default_timer()
+        #print(str(numv) + " completed after " + str(stop - start) + " seconds")
+
+    stop = timeit.default_timer()
+    print('End time: ', stop - start)
+    #print(tpddict)
+
     return tpddict
 
 
@@ -1219,7 +1950,7 @@ def distmatrix_from_annotations(graphfile, outfile="distmatrix.tsv"):
             print("no annotation called 'shortest_distances' found. Please use gt.shortest_distances to find APSP")
 
     distarray = np.vstack(arraylist)  # create 2D array from the list of 1D arrays
-    pd.DataFrame(distarray).to_csv(outfile, sep=" ")
+    pd.DataFrame(distarray).to_csv(outfile, sep="\t")
     return(distarray)
 
 
@@ -1233,7 +1964,7 @@ def get_tpd(nodelist, distarray):
     row = list(row)
     col = list(col)
     tpd = math.fsum(distarray[row, col])  # vectorized addition of PD at all combs for TPD calculation
-    print("TPD of set: " + str(tpd))
+    #print("TPD of set: " + str(tpd))
 
     return tpd
 
@@ -1301,7 +2032,7 @@ def get_tptpd(nodelist, distmatrix, tpthresh=0.4):
         row = list(row)
         col = list(col)
         tpd = math.fsum(distarray[row, col])  # vectorized addition of PD at all combs for TPD calculation
-        print("Top% (" + str(tpthresh * 100) + "%) TPD: " + str(tpd))
+        #print("Top% (" + str(tpthresh * 100) + "%) TPD: " + str(tpd))
 
     return tpd
 
@@ -1324,10 +2055,10 @@ def all_go_tpd(godict, distmatrix, outfile):
             row = list(row)
             col = list(col)
             tpd = math.fsum(distarray[row, col])  # vectorized addition of PD at all combs for TPD calculation
-            print(term + "TPD: " + str(tpd))
+            #print(term + "TPD: " + str(tpd))
             with open(outfile, "a+") as f:
                 f.write(term + ", " + str(tpd) + "\n")
-                print(term + " TPD written to " + outfile)
+                #print(term + " TPD written to " + outfile)
         except ValueError as ve:
             print("ERROR ON " + str(term))
             print(ve)
@@ -1391,11 +2122,11 @@ def all_go_tptpd(godict, distmatrix, outfile, tpthresh=0.2):
             row = list(row)
             col = list(col)
             tpd = math.fsum(distarray[row, col])  # vectorized addition of PD at all combs for TPD calculation
-            print(term + "Top% (" + str(tpthresh * 100) + "%) TPD: " + str(tpd))
+            #print(term + "Top% (" + str(tpthresh * 100) + "%) TPD: " + str(tpd))
 
             with open(outfile, "a+") as f:
                 f.write(term + ", " + str(tpd) + "\n")
-                print(term + " TPD written to " + outfile)
+
         except ValueError as ve:
             print("ERROR ON " + str(term))
             print(ve)
@@ -1406,6 +2137,406 @@ def all_go_tptpd(godict, distmatrix, outfile, tpthresh=0.2):
     print('Total Runtime: ', stop - start)  # Timer Block
 
     return None
+
+
+# gets linear distance between nodes/genes from a given set and plot them against their go rank
+def get_linear_distances_tpd(resultsfile, gafname, gencodefile, outfile=None, nsamples=1000000, verbose=True, plot=True):
+    # create "gene":"chr:startpos-endpos" dictionary
+    if verbose:
+        print("creating gene:position dictionary...")
+    geneposdict = {}  # initialize dict
+    gencode = pd.read_csv(gencodefile)  # load gencode table
+    for index, row in gencode.iterrows():  # iterate through table
+        chrom = row['seqid']
+        startpos = int(row['start'])
+        endpos = int(row['end'])
+        name = row['attributes'].split(";")[3].split("=")[1]  # extracts gene name from attributes column
+
+        valstring = chrom + ":" + str(startpos) + "-" + str(endpos)
+        geneposdict[name] = valstring  # add gene to dict
+    del gencode  # delete from memory to free up resources
+
+    # create "term":[genes] dictionary from gaf file from GO consortium
+    if verbose:
+        print("creating GOterm:genes dictionary...")
+    gogenesdict = {}  # dict for storing "GOid":[list of genes] dictionary
+    with open(gafname, "r") as gaf:
+        for line in gaf:
+            if not line.startswith("!"):  # ignore header lines
+                gene = line.split("\t")[2]  # retrieve gene name from 3rd column
+                goid = line.split("\t")[4]  # retrieve GOid from 5th column
+                if goid in gogenesdict:  # if go id is in dict already, append new gene to list
+                    gogenesdict[goid].append(gene)
+                else:  # else create new dict entry for genes as list of strings (with only one entry for now)
+                    gogenesdict[goid] = [gene]
+
+    # get ranked list of go terms from results file
+    if verbose:
+        print(" getting ranked list of GO terms from results file...")
+    rankedgolist = []
+    with open(resultsfile, "r") as resf:  # open results file
+        for line in resf:  # iterate through file to extract ranked list of go terms
+            if not line.startswith(","):  # skip header line of file
+                rankedgolist.append(line.split(",")[1].strip())  # append go term to list
+
+    # in order, iterate through ranked list of GO terms
+    if verbose:
+        print("getting linear distances for all pairs of genes per ranked GO terms...")
+    golindistdict = {}
+    for term in rankedgolist:  # iterate through ranked list of goterms
+        # get all genes associated with that term
+        try:
+            genelist = gogenesdict[term]
+        except KeyError as ke:
+            if verbose:
+                print("Could not get gene info for " + term)
+            golindistdict[term] = -1
+            continue
+        # get position/loc info for each term in list
+        locdict = {}  # dictionary will contain chromosomes as key, list of positions within that chromosome as value
+        for g in genelist:
+            try:
+                locinfo = geneposdict[g]
+            except KeyError as ke:
+                if verbose:
+                    print("KeyError: " + g + " not found in gencode dictionary")
+                continue
+
+            if locinfo.split(":")[0] in locdict:  # if chrom is already in dict, append new position info to list
+                locdict[locinfo.split(":")[0]].append(locinfo.split(":")[1])
+            else:  # else create new entry for chromosome
+                locdict[locinfo.split(":")[0]] = [locinfo.split(":")[1]]
+
+        # get number of valid gene pairs (pairs of genes that exist on the same chromosome)
+        paircount = 0  # keep track of pair count so we can use as divisor for average pairwise distance
+        dist = 0  # keep total distance for all pairs as single value, to be divided by pair count
+        for chrom in locdict.keys():
+            if len(locdict[
+                       chrom]) >= 2:  # only can count pairwise distance if there are at least two genes on chromosome
+                uniquelist = list(
+                    set(locdict[chrom]))  # ensure all gene entries in list are unique by removing duplicates
+                combs = list(combinations(uniquelist, 2))  # get all pairwise combinations
+                paircount = paircount + len(combs)  # add pair count for chromosome to total pair count
+                for c in combs:  # for each pair, find distance between them
+                    g1, g2 = c  # unpack tuple
+                    start1 = g1.split("-")[0]  # get start pos for gene 1
+                    stop1 = g1.split("-")[1]  # get stop pos for gene 1
+                    start2 = g2.split("-")[0]  # get start pos for gene 2
+                    stop2 = g2.split("-")[1]  # get stop pos for gene 2
+                    if verbose:
+                        print(
+                            "start1: " + str(int(start1)) + ", stop1: " + str(int(stop1)) + ", start2: "
+                            + str(int(start2)) + ", stop2: " + str(int(stop2)))
+                    if int(start1) > int(stop2):  # if gene 1 is later pos that gene 2, dist = start1 - stop2
+                        pairdist = int(start1) - int(stop2)
+                        #print(str(start1) + "-" + str(stop2))
+                    elif int(start2) > int(stop1):  # else is opposite
+                        pairdist = int(start2) - int(stop1)
+                        #print(str(start2) + "-" + str(stop1))
+                    else:  # only remaining case should be if start and stop are equal (which should be exceedingly rare)
+                        pairdist = 0
+                    if verbose:
+                        print("pairdist: " + str(pairdist))
+                    dist = dist + pairdist  # add distance of pair to total summed distance
+                if verbose:
+                    print(term + ": " + str(dist) + "bp")
+
+        # get average linear distance for gene set
+        try:
+            avglindist = float(dist) / float(paircount)
+            golindistdict[term] = avglindist
+            if verbose:
+                print("average linear distance for set: " + str(avglindist))
+        except ZeroDivisionError as ze:
+            if verbose:
+                print("Could not calculate linear distance for term: " + term)
+            continue
+
+    # check dict
+    if verbose:
+        for k in list(golindistdict.keys()):
+            print(k + ": " + str(golindistdict[k]))
+
+    # get average linear distance for random pairs of genes (n samples = 1000000)
+    if verbose:
+        print("sampling random gene pairs to get average linear distance (N=" + str(nsamples) + ")...")
+    samplecounter = 0
+    distlist = []
+    with tqdm(total=nsamples) as pbar:  # make pbar for sampling loop
+        while samplecounter < nsamples:
+            genepair = random.sample(list(geneposdict.keys()), 2)
+            if geneposdict[genepair[0]].split(":")[0] == geneposdict[genepair[1]].split(":")[
+                0]:  # if random genes share the same chromosome
+                g1, g2 = genepair  # unpack tuple
+                # print(genepair)
+                # print(geneposdict[genepair[0]])
+                # print(geneposdict[genepair[1]])
+                start1 = geneposdict[genepair[0]].split(":")[1].split("-")[0]  # get start pos for gene 1
+                stop1 = geneposdict[genepair[0]].split(":")[1].split("-")[1]  # get stop pos for gene 1
+                start2 = geneposdict[genepair[1]].split(":")[1].split("-")[0]  # get start pos for gene 2
+                stop2 = geneposdict[genepair[1]].split(":")[1].split("-")[1]  # get stop pos for gene 2
+                if int(start1) > int(stop2):  # if gene 1 is later pos that gene 2, dist = start1 - stop2
+                    pairdist = int(start1) - int(stop2)
+                    #print(str(start1) + "-" + str(stop2))
+                elif int(start2) > int(stop1):  # else is opposite
+                    pairdist = int(start2) - int(stop1)
+                    #print(str(start2) + "-" + str(stop1))
+                else:  # only remaining case should be if start and stop are equal (which should be exceedingly rare)
+                    pairdist = 0
+
+                distlist.append(pairdist)  # append new distance to pairdistlist
+                samplecounter = samplecounter + 1  # increment counter
+                pbar.update()
+
+    # get mean and standard deviation for random gene pairs
+    mean = sum(distlist) / len(distlist)
+    variance = sum([((x - mean) ** 2) for x in distlist]) / len(distlist)
+    stdev = variance ** 0.5
+
+    # create a plot of linear distance vs GO term ranking with line for avg linear distance and std dev
+    # create lists to plot
+    ranking = range(len(rankedgolist))  # data for x-axis
+    rankeddistlist = []  # initialize list for y-axis
+    for term in rankedgolist:  # append distance for each ranked GO term in order from most to least significant
+        try:
+            rankeddistlist.append(golindistdict[term])
+        except KeyError as ke:
+            if verbose:
+                print("no linear distance found for " + term)
+            rankeddistlist.append(-1)
+
+    # replace -1 distances with None
+    ilist = []
+    for i in range(len(rankeddistlist)):
+        if rankeddistlist[i] != -1:
+            ilist.append(i)  # list of indices with actual linear distance values
+    reallindistlist = [rankeddistlist[x] for x in ilist]
+
+    if plot:
+        print("plotting...")
+        # Create a scatter plot
+        plt.figure().set_figwidth(15)
+        plt.scatter(ranking, rankeddistlist, s=0.5, label='Linear Distance vs GO Ranking', color='black')
+
+        # Set labels for the x and y axes
+        plt.xlabel('Ranking of GO term by TPD significance')
+        plt.ylabel('Linear distance (bp)')
+
+        # add lines for avg linear distance and standard deviations
+        meanlabel = "mean = " + str(mean)
+        upperlabel = "stddev = " + str(stdev)
+        plt.axhline(y=mean, color='red', linestyle='-', label=meanlabel)  # mean
+        plt.axhline(y=mean + stdev, color='red', linestyle='--', label=upperlabel)  # stddev upper bound
+        plt.axhline(y=mean - stdev, color='red', linestyle='--')  # stddev lower bound
+
+        # Show a legend
+        plt.legend()
+
+        # Display the plot
+        plt.savefig(outfile)
+        if verbose:
+            print("plot saved as " + outfile)
+
+        corr, _ = pearsonr(ranking, rankeddistlist)
+
+        if verbose:
+            print("Pearson Correlation = " + str(corr))
+
+    if outfile:
+        with open(outfile, "w") as f:
+            for i in rankeddistlist:
+                f.write(str(i) + "\n")
+
+    if verbose:
+        print(rankeddistlist)
+
+    return rankeddistlist
+
+
+# compare average linear distances of nodes in same MCL/Spectral cluster versus average linear distance globally
+def do_linear_analysis_mcl(graphfile, resultsfile, gencodefile, outfile=None, nsamples=10000, verbose=True, plot=True,
+                           plotfile="plot.csv"):
+    # create "gene":"chr:startpos-endpos" dictionary
+    if verbose:
+        print("creating gene:position dictionary...")
+    geneposdict = {}  # initialize dict
+    gencode = pd.read_csv(gencodefile)  # load gencode table
+    for index, row in gencode.iterrows():  # iterate through table
+        chrom = row['seqid']
+        startpos = int(row['start'])
+        endpos = int(row['end'])
+        name = row['attributes'].split(";")[1].split("=")[1].split(".")[0]  # extracts ensembl gene id from attributes column
+
+        valstring = chrom + ":" + str(startpos) + "-" + str(endpos)
+        geneposdict[name] = valstring  # add gene to dict
+    del gencode  # delete from memory to free up resources
+
+    # filter geneposdict so only contains genes that are annotated in the network
+    # load graph
+    if type(graphfile) == str:
+        g = load_graph(graphfile)
+    elif type(graphfile) == Graph:
+        g = graphfile
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+    # build graph genes list
+    graphgeneslist = []
+    for v in g.vertices():
+        graphgeneslist.extend(g.vp.genes[v])
+    graphgeneslist = list(set(graphgeneslist))
+    if verbose:
+        print(graphgeneslist[1])
+        print(list(geneposdict.keys())[1])
+        print("# of genes in graph: " + str(len(graphgeneslist)))  # TODO remove later
+    del g
+
+    # use graphgeneslist to filter geneposdict
+    toremovelist = []
+    for gene in geneposdict.keys():
+        if gene not in list(graphgeneslist):
+            toremovelist.append(gene)
+    for gene in toremovelist:
+        geneposdict.pop(gene)
+
+    # get lists of intersecting genes from gprofiler results file
+    clustgenelist = []
+    with open(resultsfile, "r") as rf:
+        for line in rf:
+            if not line.startswith(","):  # ignore header lines
+                genesliststring = line.split("query")[1].split("]")[1].split("[")[1]  # get "intersections" line from gprofiler results
+                geneslistraw = genesliststring.split(", ")  # hack off [] and split into list of strings
+                geneslist = [x[1:-1] for x in geneslistraw]  # hack off '' to clean up gene names
+                clustgenelist.append(geneslist)  # append list to list
+
+    # for each cluster, get average linear distance for genes on same chromosome
+    avg_distlist = []  # list of average distances for each enriched GOterm gene in each cluster
+    for genelist in clustgenelist:
+        distlist = []  # list of distances for averaging later
+        # get all pairwise combinations
+        vcombs = list(combinations(genelist, 2))
+
+        # get distances for all gene pairs that exist on the same chromosome
+        for g1, g2 in vcombs:
+            if g1 in geneposdict and g2 in geneposdict:
+                pos1 = geneposdict[g1]
+                chr1 = pos1.split(":")[0]
+                start1 = int(pos1.split(":")[1].split("-")[0])
+                end1 = int(pos1.split(":")[1].split("-")[1])
+
+                pos2 = geneposdict[g2]
+                chr2 = pos2.split(":")[0]
+                start2 = int(pos2.split(":")[1].split("-")[0])
+                end2 = int(pos2.split(":")[1].split("-")[1])
+
+                #print(pos1 + " -> " + pos2)  # TODO read as verbose option
+
+                if chr1 == chr2:
+                    if start1 > end2 and end1 > end2:  # if 1 is later in chrom than 2
+                        dist = start1 - end2
+                    elif start1 < start2 and end1 < start2:  # if 2 is later in chrom than 1
+                        dist = start2 - end1
+                    else:
+                        dist = 0  # if any overlap dist is 0
+
+                    distlist.append(dist)  # append distances
+                else:
+                    continue  # skip if not same chromosome
+            else:
+                if verbose:
+                    print(g1 + " or " + g2 + " not in dict. Skipping...")  # TODO remove?
+                continue
+
+        # add avg dist to list
+        if distlist:
+            avgdist = sum(distlist)/len(distlist)  # get average (mean) of distances from all nodes that share chromosomes
+        else:
+            avgdist = -1  # if distlist is empty, no nodes are on same chrom so set avgdist to -1
+        avg_distlist.append(avgdist)
+
+    # get average linear distance for random pairs of genes (n samples = 10000)
+    if verbose:
+        print("sampling random gene pairs to get average linear distance (N=" + str(nsamples) + ")...")
+    samplecounter = 0
+    distlist = []
+
+    with tqdm(total=nsamples) as pbar:  # make pbar for sampling loop
+        while samplecounter < nsamples:
+            genepair = random.sample(list(geneposdict.keys()), 2)
+            if geneposdict[genepair[0]].split(":")[0] == geneposdict[genepair[1]].split(":")[0]:  # if random genes share the same chromosome
+                g1, g2 = genepair  # unpack tuple
+                #print(genepair)
+                #print(geneposdict[genepair[0]])
+                #print(geneposdict[genepair[1]])
+                start1 = geneposdict[genepair[0]].split(":")[1].split("-")[0]  # get start pos for gene 1
+                stop1 = geneposdict[genepair[0]].split(":")[1].split("-")[1]  # get stop pos for gene 1
+                start2 = geneposdict[genepair[1]].split(":")[1].split("-")[0]  # get start pos for gene 2
+                stop2 = geneposdict[genepair[1]].split(":")[1].split("-")[1]  # get stop pos for gene 2
+                if int(start1) > int(stop2):  # if gene 1 is later pos that gene 2, dist = start1 - stop2
+                    pairdist = int(start1) - int(stop2)
+                    #print(str(start1) + "-" + str(stop2))
+                elif int(start2) > int(stop1):  # else is opposite
+                    pairdist = int(start2) - int(stop1)
+                    #print(str(start2) + "-" + str(stop1))
+                else:  # only remaining case should be if start and stop are equal (which should be exceedingly rare)
+                    pairdist = 0
+
+                distlist.append(pairdist)  # append new distance to pairdistlist
+                samplecounter = samplecounter + 1  # increment counter
+                pbar.update()
+
+    if plot:
+        # plotting
+
+        # create a plot of linear distance vs random ranking with line for avg linear distance and std dev
+        # create lists to plot
+        if verbose:
+            print("plotting...")
+        ranking = range(len(avg_distlist))  # data for x-axis
+
+        # replace -1 distances with None
+        ilist = []
+        for i in range(len(avg_distlist)):
+            if avg_distlist[i] != -1:
+                ilist.append(i)  # list of indices with actual linear distance values
+        reallindistlist = [avg_distlist[x] for x in ilist]
+
+        # get mean and standard deviation for random gene pairs
+        mean = sum(reallindistlist) / len(reallindistlist)
+        variance = sum([((x - mean) ** 2) for x in reallindistlist]) / len(reallindistlist)
+        stdev = variance ** 0.5
+
+        # Create a scatter plot
+        plt.figure().set_figwidth(15)
+        plt.scatter(ilist, reallindistlist, s=0.5, label='Linear Distance vs significant gene cluster', color='black')
+
+        # Set labels for the x and y axes
+        plt.xlabel('number of enriched gene (random)')
+        plt.ylabel('Linear distance (bp)')
+
+        # add lines for avg linear distance and standard deviations
+        meanlabel = "mean = " + str(mean)
+        upperlabel = "stddev = " + str(stdev)
+        plt.axhline(y=mean, color='red', linestyle='-', label=meanlabel)  # mean
+        plt.axhline(y=mean + stdev, color='red', linestyle='--', label=upperlabel)  # stddev upper bound
+        plt.axhline(y=mean - stdev, color='red', linestyle='--')  # stddev lower bound
+
+        # Show a legend
+        plt.legend()
+
+        # Display the plot
+        plt.savefig(plotfile)
+        if verbose:
+            print("plot saved as " + plotfile)
+
+    if outfile:
+        # write avg distances to file
+        with open(outfile, "w") as outf:
+            for dist in avg_distlist:
+                outf.write(str(dist) + "\n")
+
+
+    return avg_distlist
 
 
 # get list of ks for a graph, where k is the number of vertices annotated with a particular GO term
@@ -1423,6 +2554,7 @@ def get_vlengths(graph, prop="goterms"):
 # pairwise swapping of goterms between random nodes for generation of False Discovery Rate
 # 1000000000x(for random pair of nodes, swap one value of 'goterms')
 # vars refer to go, as in "golist", but could be reactome or any other annotation set as well
+# DEPRECATED in favour of swap_all_goterms()
 def label_swap(graph, label="goterms", outfile="swappedGraph.gt", m=3000000):
     # load graph
     if type(graph) == str:
@@ -1483,6 +2615,64 @@ def label_swap(graph, label="goterms", outfile="swappedGraph.gt", m=3000000):
 
     g.save(outfile, fmt="gt")
     return None
+
+
+# new implementation of shuffling that guarantees GO terms are annotated to the same number of nodes as originally
+def swap_all_goterms(graph, outfile="swappedGraph.gt"):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+
+    # build list of terms to sample from and dictionary of node:#annotations
+    annot_per_node_dict = {}
+    annot_bag = []  # list to be used as a bag randomizer
+    print("Filling bag randomizer...")
+    for v in tqdm(g.iter_vertices()):
+        annot_list = list(g.vp.goterms[v])  # retrieve list of annotations
+        annot_per_node_dict[v] = len(annot_list)  # get count of annotations for later
+        annot_bag.extend(annot_list)  # add list of annotations to bag
+
+    # get counts of go terms and list of vertices to recieve new annotations
+    annot_set = list(set(annot_bag))
+    vlist = list(annot_per_node_dict.keys())
+    vlistcopy = [x for x in vlist]
+    annot_countdict = {}
+    for annot in annot_set:  # populate a dictionary where key:value is [annotation]:[number of vertices with annotation]
+        annot_countdict[annot] = annot_bag.count(annot)
+
+    new_annot_dict = {}
+    # for each annotation, randomly assign to setsize (annot_countdict[annot]) number of vertices
+    for annot in annot_set:
+        try:
+            x = annot_countdict[annot]
+            for v in random.sample(vlist, x):
+                if v in new_annot_dict.keys():
+                    new_annot_dict[v].append(annot)
+                else:
+                    new_annot_dict[v] = [annot]
+                # if vertex has enough annotations, remove it from vlist
+                if len(new_annot_dict[v]) >= annot_per_node_dict[v]:
+                    vlist.remove(v)
+        except ValueError as ve:
+            print("Not enough vertices left to sample. Allowing sampling from all previously annotated vertices...")
+            for v in random.sample(vlistcopy, x):
+                if v in new_annot_dict.keys():
+                    new_annot_dict[v].append(annot)
+                else:
+                    new_annot_dict[v] = [annot]
+
+    # convert dict to vertex property array
+    new_goterm_prop = g.new_vertex_property("vector<string>")
+    for v in new_annot_dict.keys():
+        new_goterm_prop[v] = new_annot_dict[v]
+
+    # make property map internal and save graph
+    g.vp.goterms = new_goterm_prop
+    g.save(outfile)
 
 
 # remove nodes with degree greater than degreecutoff from graph
@@ -1597,7 +2787,7 @@ def get_go_tpd_pvals(graph, tpdfile, shuftpdfile, distrnfile, approxdist=False, 
             shufpvalsdict[i] = shufpval
             # print("shufpval: " + str(shufpvalsdict[i]))
 
-        print(str(i) + " pval: " + str(pval) + " / shufpval: " + str(shufpval))
+        #print(str(i) + " pval: " + str(pval) + " / shufpval: " + str(shufpval))
     # coerce to dataframe
     df = pd.DataFrame([nndict, tpddict, pvalsdict, shuftpddict, shufpvalsdict],
                       index=["nnodes", "tpd", "pval", "shuftpd", "shufpval"])
@@ -1704,61 +2894,6 @@ def get_tpd_pvals(tpdfile, shuftpdfile, distrnfile, approxdist=True):
     return df
 
 
-# draws histogram of significant pvals at decreasing thresholds to determine FDR cutoff (Panel A)
-def plot_fdr_pval_histogram(df, title="FDR Cutoff Plot", stepsize=0.0001):
-    pylist = []
-    shufpylist = []
-    xlist = list(np.arange(0.1, 0, -stepsize))
-
-    # create list of bar
-    for i in tqdm(xlist):
-        pylist.append(len(list(filter(lambda x: x < i, pd.to_numeric(df["pval"], errors='coerce')))))
-        shufpylist.append(len(list(filter(lambda x: x < i, pd.to_numeric(df["shufpval"], errors='coerce')))))
-
-    fig = go.Figure(data=[
-        go.Bar(name='Real Graph', x=xlist, y=pylist),
-        go.Bar(name='Shuffled Graph', x=xlist, y=shufpylist)
-    ], layout=go.Layout(plot_bgcolor='rgba(0,0,0,0)'))
-    # Change the bar mode
-    fig.update_xaxes(type="log")
-    fig.update_layout(barmode='group',
-                      title=title,
-                      bargap=0,
-                      xaxis_title="p-value threshold",
-                      yaxis_title="Number of GO terms with p-value lower than threshold")
-    return fig
-
-
-# takes df from gettpdvals() and outputs a comparative distribution plot for TPD pvals (Panel B)
-def plot_real_shuffled_tpd_distributions(df, title="Real and Shuffled TPD Distributions"):
-    fig = go.Figure()
-    fig.add_trace(go.Histogram(
-        x=df["pval"],
-        histnorm="probability density",
-        name="Real Graph",
-        xbins=dict(start=0, end=1, size=0.01),
-        marker_color="#2769F4"
-    ))
-
-    fig.add_trace(go.Histogram(
-        x=df["shufpval"],
-        histnorm="",
-        name="Shuffled Graph",
-        xbins=dict(start=0, end=1, size=0.01),
-        marker_color="#E9320B"
-    ))
-
-    fig.update_layout(
-        title_text=title,  # title of plot
-        xaxis_title_text='p-value',  # xaxis label
-        yaxis_title_text='count',  # yaxis label
-        bargap=0.2,  # gap between bars of adjacent location coordinates
-        bargroupgap=0.1  # gap between bars of the same location coordinates
-    )
-
-    return fig
-
-
 # system call to c++ program that calculates distance matrix
 def generate_distance_matrix(graphmlfile, outfile="distmatrix.tsv", sofile="gothicAPSP.so", processors=1):
     # check that files have leading "./" so subprocess.run() will recognize them
@@ -1782,6 +2917,7 @@ def generate_distance_matrix(graphmlfile, outfile="distmatrix.tsv", sofile="goth
         print("ERROR: Djikstra APSP c++ subprocess failed\n")
         print("stdout:", cpp_process.stdout)
         print("stderr:", cpp_process.stderr)
+
 
 def count_edges(g):
     count = 0
@@ -1810,7 +2946,7 @@ def chromosome_annotate(g):
 
 # annotate whether edges repressent intrachromosomal or interchromosomal contacts
 def contact_annotate(g):
-    eprop_contactType = g.new_edge_property("string")
+    eprop_contactType = g.new_edge_property("bool")
 
     try:
         # annotate graph with chromosomes if not already
@@ -1823,31 +2959,120 @@ def contact_annotate(g):
     # test and annotate edges
     for s, t in g.iter_edges():
         if g.vp.chromosome[s] == g.vp.chromosome[t]:
-            eprop_contactType[g.edge(s, t)] = "intrachromosomal"
+            eprop_contactType[g.edge(s, t)] = False
         else:
-            eprop_contactType[g.edge(s, t)] = "interchromosomal"
+            eprop_contactType[g.edge(s, t)] = True
 
     # make edge property internal
-    g.ep["contactType"] = eprop_contactType  # make eprop map internal so it saves with graph
+    g.ep["interchromosomal"] = eprop_contactType  # make eprop map internal so it saves with graph
 
 
-def create_top_edges_graph(g, threshold=0.05, outfile="top5percentGraph.gt"):
+# extract interchromosomal contacts
+def extract_interchromosomal_subgraph(graph, outfile, verbose=False):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    # annotate contacts
+    contact_annotate(g)
+
+    # save subgraph with only interchromosomal edges
+    # create graph view, and then save the graph
+    g.set_edge_filter(g.ep.interchromosomal)
+    fg = Graph(g=g, directed=False, prune=True)
+    gv = extract_largest_component(fg, prune=True)
+    if verbose:
+        print("New NumEdges: " + str(count_edges(gv)))
+    gv.save(outfile)
+
+    if verbose:
+        lccCount = count_vertices(gv)
+        ogCount = count_vertices(g)
+        print("number of vertices in original graph: " + str(ogCount))
+        print("number of vertices in largest component of subgraph: " + str(lccCount))
+
+# creates a graph with low-weight edges removed
+# if weights_are_distances is True, takes edges with lowest values. If False takes highest values
+def create_top_edges_graph(graph, threshold=0.05, outfile="top5percentGraph.gt", weights_are_distances=True):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys. exit()
+
     print("NumEdges: " + str(count_edges(g)))
     # for all edges in graph, add weight to a list, sort the list, then calculate threshold for top%
-    eWeightList = []
-    for edge in g.edges():
-        eWeightList.append(g.ep.weight[edge])
+    if weights_are_distances:
+        eWeightList = np.sort(g.ep.weight.a)  # sorts in ascending order if weights are like distances
+    else:
+        eWeightList = np.sort(g.ep.weight.a)[::-1]  # sorts in descending order if weights are like similarities
 
-    eWeightList.sort(reverse=True)  # sorts in descending order
     cutoffIndex = int(len(eWeightList) * threshold)
     cutoffVal = eWeightList[cutoffIndex]
     print("sorted")
+    print(cutoffVal)
+
+    # apply a boolean property map where prop=T is edge weight is in the top ?%
+    TopPercentEdge = g.new_edge_property("bool")
+    g.edge_properties["TopPercentEdge"] = TopPercentEdge
+
+    if weights_are_distances:
+        for e in g.edges():
+            if g.ep.weight[e] <= cutoffVal:  # weights with distance shorter than cutoff are kept
+                g.ep.TopPercentEdge[e] = True
+            else:
+                g.ep.TopPercentEdge[e] = False
+    else:
+        for e in g.edges():
+            if g.ep.weight[e] >= cutoffVal:  # weights with higher similarity than cutoff are kept
+                g.ep.TopPercentEdge[e] = True
+            else:
+                g.ep.TopPercentEdge[e] = False
+
+    # create graph view, and then save the graph
+    g.set_edge_filter(TopPercentEdge)
+    fg = Graph(g=g, directed=False, prune=True)
+    print("New NumEdges: " + str(count_edges(fg)))
+    fg.save(outfile)
+
+
+# creates a graph with low-weight edges removed
+def create_top_edges_plus_mst_graph(graph, threshold=0.05, outfile="top5percentGraph.gt"):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys. exit()
+
+    print("NumEdges: " + str(count_edges(g)))
+    # for all edges in graph, add weight to a list, sort the list, then calculate threshold for top%
+    eWeightList = np.sort(g.ep.weight.a) # sorts in ascending order
+    cutoffIndex = int(len(eWeightList) * threshold)  # gets negative index bc list is sorted smallest to largest
+    cutoffVal = eWeightList[cutoffIndex]
+    print("sorted")
+
+    # get minimum spanning tree
+    mst = min_spanning_tree(g, weights=g.ep.weight)  #remember bool(mst[g.edge(s,t)])
 
     # apply a boolean property map where prop=T is edge weight is in the top ?%
     TopPercentEdge = g.new_edge_property("bool")
     g.edge_properties["TopPercentEdge"] = TopPercentEdge
     for e in g.edges():
-        if g.ep.weight[e] >= cutoffVal:
+        if g.ep.weight[e] <= cutoffVal or bool(mst[e]):
             g.ep.TopPercentEdge[e] = True
         else:
             g.ep.TopPercentEdge[e] = False
@@ -1856,6 +3081,156 @@ def create_top_edges_graph(g, threshold=0.05, outfile="top5percentGraph.gt"):
     g.set_edge_filter(TopPercentEdge)
     print("New NumEdges: " + str(count_edges(g)))
     g.save(outfile)
+
+
+# takes a graph, removes all but the top k edges per node
+def retain_top_k_edges_per_node(graph, k=4, outfile=None):
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+    if not g.is_directed():  # only works if graph is undirected
+
+        # Get the edge weights into a numpy array
+        weights = np.array([e for e in g.ep.weight], dtype=float)
+        # Get arrays of source and target indices for each edge
+        source = np.array([e.source() for e in g.edges()], dtype=int)
+        target = np.array([e.target() for e in g.edges()], dtype=int)
+
+        # Combine the source, target, and weights for sorting and manipulation
+        edges = np.vstack((source, target, weights)).T
+
+        # For undirected graphs, we treat each edge twice: once for each direction
+        edges = np.vstack((edges, edges[:, [1, 0, 2]]))
+
+        # Sort edges based on weights
+        edges_sorted = edges[edges[:, 2].argsort()]
+
+        # Identify unique edges after sorting to avoid double removal
+        _, unique_indices = np.unique(edges_sorted[:, :2], axis=0, return_index=True)
+        edges_unique_sorted = edges_sorted[np.sort(unique_indices)]
+
+        # This step involves custom logic to keep the top k edges for each node
+        to_keep_indices = np.array([], dtype=int)
+        for node in np.unique(edges_unique_sorted[:, :2]):
+            # Find indices of edges connected to this node
+            idx = np.where((edges_unique_sorted[:, 0] == node) | (edges_unique_sorted[:, 1] == node))[0]
+            # If there are more than k edges, keep only the indices of the top k based on weight
+            if len(idx) > k:
+                to_keep_indices = np.concatenate((to_keep_indices, idx[:k]))
+            else:
+                to_keep_indices = np.concatenate((to_keep_indices, idx))
+
+        # Determine edges to remove
+        all_indices = np.arange(edges_unique_sorted.shape[0])
+        to_remove = np.setdiff1d(all_indices, to_keep_indices)
+
+        # Convert to list of edge descriptors for removal
+        edges_to_remove = [g.edge(g.vertex(int(edges_unique_sorted[i, 0])), g.vertex(int(edges_unique_sorted[i, 1])))
+                           for i in to_remove]
+        # Convert to list of tuples for easier duplicate removal
+        edges_to_remove_tuples = [(int(edges_unique_sorted[i, 0]), int(edges_unique_sorted[i, 1])) for i in to_remove]
+        # Create a set to hold unique edges, treating each edge as a sorted tuple to handle undirected nature
+        unique_edges_to_remove = set(tuple(sorted(edge)) for edge in edges_to_remove_tuples)
+        # Now convert these unique, sorted tuples back into edge descriptors for removal
+        unique_edges_to_remove_descriptors = [g.edge(g.vertex(edge[0]), g.vertex(edge[1])) for edge in
+                                              unique_edges_to_remove]
+        # Remove the edges
+        for e in unique_edges_to_remove_descriptors:
+            if e:  # Check if the edge descriptor is not None
+                g.remove_edge(e)
+
+        if outfile is None:
+            return g
+        else:
+            g.save(outfile)
+
+    else:
+        raise ValueError("This function is intended for undirected graphs only.")
+
+
+# takes a graph, removes all but the Minimum Spanning Tree and top k edges per node
+def retain_top_k_plus_mst_edges_per_node(graph, k=0, outfile=None):
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+    if not g.is_directed():  # only works if graph is undirected
+
+        # get minimum spanning tree
+        mst = min_spanning_tree(g, weights=g.ep.weight)
+
+        # if keeping more than the MST, calculate graph containing top edges per node
+        if k > 0:
+            # Get the edge weights into a numpy array
+            weights = np.array([e for e in g.ep.weight], dtype=float)
+            # Get arrays of source and target indices for each edge
+            source = np.array([e.source() for e in g.edges()], dtype=int)
+            target = np.array([e.target() for e in g.edges()], dtype=int)
+
+            # Combine the source, target, and weights for sorting and manipulation
+            edges = np.vstack((source, target, weights)).T
+
+            # For undirected graphs, we treat each edge twice: once for each direction
+            edges = np.vstack((edges, edges[:, [1, 0, 2]]))
+
+            # Sort edges based on weights
+            edges_sorted = edges[edges[:, 2].argsort()]
+
+            # Identify unique edges after sorting to avoid double removal
+            _, unique_indices = np.unique(edges_sorted[:, :2], axis=0, return_index=True)
+            edges_unique_sorted = edges_sorted[np.sort(unique_indices)]
+
+            # This step involves custom logic to keep the top k edges for each node
+            to_keep_indices = np.array([], dtype=int)
+            for node in np.unique(edges_unique_sorted[:, :2]):
+                # Find indices of edges connected to this node
+                idx = np.where((edges_unique_sorted[:, 0] == node) | (edges_unique_sorted[:, 1] == node))[0]
+                # If there are more than k edges, keep only the indices of the top k based on weight
+                if len(idx) > k:
+                    to_keep_indices = np.concatenate((to_keep_indices, idx[:k]))
+                else:
+                    to_keep_indices = np.concatenate((to_keep_indices, idx))
+
+            # Determine edges to remove
+            all_indices = np.arange(edges_unique_sorted.shape[0])
+            to_remove = np.setdiff1d(all_indices, to_keep_indices)
+
+            # Convert to list of edge descriptors for removal
+            edges_to_remove = [g.edge(g.vertex(int(edges_unique_sorted[i, 0])), g.vertex(int(edges_unique_sorted[i, 1])))
+                               for i in to_remove]
+            # Convert to list of tuples for easier duplicate removal
+            edges_to_remove_tuples = [(int(edges_unique_sorted[i, 0]), int(edges_unique_sorted[i, 1])) for i in to_remove]
+            # Create a set to hold unique edges, treating each edge as a sorted tuple to handle undirected nature
+            unique_edges_to_remove = set(tuple(sorted(edge)) for edge in edges_to_remove_tuples)
+            # Now convert these unique, sorted tuples back into edge descriptors for removal
+            unique_edges_to_remove_descriptors = [g.edge(g.vertex(edge[0]), g.vertex(edge[1])) for edge in
+                                                  unique_edges_to_remove]
+            # Remove the edges
+            for e in unique_edges_to_remove_descriptors:
+                if e:  # Check if the edge descriptor is not None
+                    if not bool(mst[e]):
+                        g.remove_edge(e)
+
+        else:  # if k=0, remove all edges not belonging to the mst
+            elist = g.get_edges()
+            for s,t in elist:
+                if g.edge(s,t):
+                    if not bool(mst[g.edge(s,t)]):
+                        #print(f"({s},{t}) is {bool(mst[g.edge(s,t)])} removing ({s},{t})")  #TODO remove
+                        g.remove_edge(g.edge(s,t))
+
+        if outfile is None:
+            return g
+        else:
+            g.save(outfile)
+
+    else:
+        raise ValueError("This function is intended for undirected graphs only.")
 
 
 # annotates HiC graph with chromosomes, then creates a subgraph for each (only including intra-chrom contacts)
@@ -1919,7 +3294,7 @@ def bins_to_dict(binfile):
     return bindict
 
 
-def generate_graph_report(graph, outfile="graphReport.txt"):
+def generate_graph_report(graph, outfile="graphReport.txt", use_lcc=True):
     # load graph
     if type(graph) == str:
         g = load_graph(graph)
@@ -1945,6 +3320,13 @@ def generate_graph_report(graph, outfile="graphReport.txt"):
     # number of edges
     statsdict["nedges"] = count_edges(g)
 
+    # # if use_lcc is True, use only the largest connected component from now on
+    # if use_lcc:
+    #     og = g
+    #     g = extract_largest_component(og)
+    #     print("using largest connected component...")
+    #     print(str(count_vertices(g)) + "/" + str(count_vertices(og)) + " nodes in lcc...")
+
     # degree distribution
     ddistCounts, ddistBins = vertex_hist(g, "total")
     statsdict["ddistCounts"] = ddistCounts
@@ -1966,6 +3348,12 @@ def generate_graph_report(graph, outfile="graphReport.txt"):
         statsdict["EstBetweennessDist"] = np.array(vBetweenList)  # array so it plays nicely with gnuplot (hopefully)
     except IndexError as ie:
         print(ie)
+        print("Cannot get betweenness centrality. Continuing...")
+    except ValueError as ve:
+        print(ve)
+        print("Cannot get betweenness centrality. Continuing...")
+    except OverflowError as oe:
+        print(oe)
         print("Cannot get betweenness centrality. Continuing...")
 
     # diameter
@@ -1998,16 +3386,18 @@ def generate_graph_report(graph, outfile="graphReport.txt"):
     intraCount = 0
     for e in g.edges():
         try:  # catch if graph hasn't been annotated with chromosome / contact info
-            if g.ep.contactType[e] == "interchromosomal":
+            if g.ep.interchromosomal[e] == True:
                 interCount = interCount + 1
-            elif g.ep.contactType[e] == "intrachromosomal":
+            elif g.ep.interchromosomal[e] == False:
                 intraCount = intraCount + 1
-        except:  # if anything goes wrong, try annotating before counting
+        except AttributeError as ae:  # if anything goes wrong, try annotating before counting
+            print(ae)
+            print("Contact info not found. Annotating...")
             chromosome_annotate(g)
             contact_annotate(g)
-            if g.ep.contactType[e] == "interchromosomal":
+            if g.ep.interchromosomal[e] == True:
                 interCount = interCount + 1
-            elif g.ep.contactType[e] == "intrachromosomal":
+            elif g.ep.interchromosomal[e] == False:
                 intraCount = intraCount + 1
 
     statsdict["interContactCount"] = interCount
@@ -2021,17 +3411,17 @@ def generate_graph_report(graph, outfile="graphReport.txt"):
     linelist = []
 
     # draw ascii logo
-    linelist.append("           _/         ,          .                           \n")
-    linelist.append("       , -' )         (\-------.,')            (\________________________________________________,\n")
-    linelist.append("     , ,-/ |          /\) )     \/            ,' _.--------------------------------------------, /\n")
-    linelist.append("   ,',  /, |         /     >--. ,)           / /\\\        _____ _____ _____ _   _ _____ _____  '\n")
-    linelist.append("  / ,  //|,'        /'    '\--'\\\)          /,'  \\\      |  __ \  _  |_   _| | | |_   _/  __ \ \n")
-    linelist.append(" / ,  // ||       ,'    (.--^( `')         //     \\\     | |  \/ | | | | | | |_| | | | | /  \/\n")
-    linelist.append("( ,  //  ||,___,-'    (__\\\  '^^^'        //       \\\    | | __| | | | | | |  _  | | | | |    \n")
-    linelist.append(" \  //   ||--.__     (    \`^--)  _____.-'/         \\\   | |_\ \ \_/ / | | | | | |_| |_| \__/\ \n")
-    linelist.append("  >'/    ||,        (      \|_(\-'      ,'           \\\   \____/\___/  \_/ \_| |_/\___/ \____/ \n")
-    linelist.append(" /,'     ||          \          \      /              \\\         .. _.| \n")
-    linelist.append("(/       ||,         \          )  ,'(     `     `    \\\,    /`\n\n")
+    linelist.append(r"           _/         ,          .                           " + "\n")
+    linelist.append(r"       , -' )         (\-------.,')            (\________________________________________________," + "\n")
+    linelist.append(r"     , ,-/ |          /\) )     \/            ,' _.--------------------------------------------, /" + "\n")
+    linelist.append(r"   ,',  /, |         /     >--. ,)           / /\\\        _____ _____ _____ _   _ _____ _____  '" + "\n")
+    linelist.append(r"  / ,  //|,'        /'    '\--'\\\)          /,' \\\      |  __ \  _  |_   _| | | |_   _/  __ \ " + "\n")
+    linelist.append(r" / ,  // ||       ,'    (.--^( `')         //     \\\     | |  \/ | | | | | | |_| | | | | /  \/" + "\n")
+    linelist.append(r"( ,  //  ||,___,-'    (__\\\  '^^^'        //      \\\    | | __| | | | | | |  _  | | | | |    " + "\n")
+    linelist.append(r" \  //   ||--.__     (    \`^--)  _____.-'/         \\\   | |_\ \ \_/ / | | | | | |_| |_| \__/\ " + "\n")
+    linelist.append(r"  >'/    ||,        (      \|_(\-'      ,'           \\\   \____/\___/  \_/ \_| |_/\___/ \____/ " + "\n")
+    linelist.append(r" /,'     ||          \          \      /              \\\                    " + "\n")
+    linelist.append(r"(/       ||,         \          )  ,'(     `     `    \\\,    " + "\n\n")
 
     # draw real data
     # try/except blocks to ensure the report will run despite errors and will be as complete as possible
@@ -2060,6 +3450,14 @@ def generate_graph_report(graph, outfile="graphReport.txt"):
     except KeyError:
         print("Did not append largest component information because it is missing")
     try:
+        linelist.append("Average node degree: " + str(np.mean(g.get_total_degrees(g.get_vertices()))) + "\n")
+    except KeyError:
+        print("Did not append node degree information because it is missing")
+    try:
+        linelist.append("Average edge weight: " + str(np.mean(g.ep.weight.a)) + "\n")
+    except KeyError:
+        print("Did not append edge weight information because it is missing")
+    try:
         linelist.append("Number of Intrachromosomal Contacts: " + str(statsdict["intraContactCount"]) + "\n")
     except KeyError:
         print("Did not append intrachromosomal contact information because it is missing")
@@ -2075,45 +3473,27 @@ def generate_graph_report(graph, outfile="graphReport.txt"):
         linelist.append("Global Clustering Coefficient (Weighted Transitivity): " + str(statsdict["transitivity"]) + "\n")
     except KeyError:
         print("Did not append transitivity information because it is missing")
+
+    # create plots that will be drawn at the bottom of the report
+    # plot degree distribution
+
+    max_count = np.max(ddistCounts)  # Determine the maximum count for scaling
+    histogram_width = 50  # Width of the histogram in characters
+    scale_factor = histogram_width / max_count  # Scale factor to fit counts within the histogram width
+    bar_value = 1/scale_factor
+
+    linelist.append("\nDegree Distribution Histogram:\n")
+    linelist.append(f"\n# = ~{str(bar_value)}\n\n")
+
+    for i, count in enumerate(ddistCounts):  # Print the histogram
+        scaled_count = int(count * scale_factor)  # Scale the count to the current scale factor
+        bar = '#' * scaled_count  # Create the bar for the histogram using '#' characters
+        linelist.append(f"{ddistBins[i]:>5} | {bar} \n")  # Print the bin and its corresponding bar
+
     for line in linelist:  # write lines to file
         f.write(line)
 
     sys.stdout = f
-
-    # create plots that will be drawn at the bottom of the report
-    # plot degree distribution
-    try:
-        x = statsdict["ddistBins"]
-        y = statsdict["ddistCounts"]
-        ymax = str(max(y)+5)
-        print("\n\n_________________________________ Degree Distribution Plot ________________________________")  # in case title doesn't work
-        print("\ny = Vertex Count")  # Since gnuplot doesn't want to print the ylabel in terminal
-        gp.plot((x, y, {'with': 'boxes'}),
-                     _with    = 'lines',
-                     terminal = 'dumb 80,80',
-                     unset    = 'grid',
-                     title    = 'Degree Distribution',
-                     xlabel   = 'Degree (Upper Bin Edge)',
-                     ylabel   = 'Count',
-                     square = True
-                )
-    except KeyError:
-        print("Could not draw plots due to missing variable")
-
-    # # plot estimated betweenness distribution (old and broken)
-    # betwnDat = statsdict["EstBetweennessDist"]
-    # betwnCnts, betwnBins = np.histogram(betwnDat, bins=67)  # 67 just because that' how big the above plot is
-    # betwnBins = betwnBins[1:]
-    # print("\n\n___________________ Estimated Betweenness Distribution Plot (n = 10000) ___________________")  # in case title doesn't work
-    # print("\ny = Edge Count")  # Since gnuplot doesn't want to print the ylabel in terminal
-    # gp.plot( (betwnBins, betwnCnts, {'with': 'boxes'}),
-    #              _with    = 'lines',
-    #              terminal = 'dumb 80,40',
-    #              unset    = 'grid',
-    #              title    = 'Estimated Betweenness Distribution',
-    #              xlabel   = 'Betweenness (Upper Bin Edge)',
-    #              ylabel   = 'Count'
-    #         )
     f.close()
     sys.stdout.close()
     sys.stdout = sys.__stdout__
@@ -2136,26 +3516,28 @@ def get_top_goterms(resultscsv, outfile="topterms.csv"):
     golist = []
     plist = []
     fdrlist = []
+    tpdlist = []
 
     for index, row in sorteddf.iterrows():
         thisgo = row["goterm"]
         thispval = row["pval"]
+        thistpd = row["tpd"]
 
         # get count in list of pval and shufpval <= pval
         pcount = sum(i <= thispval for i in sorteddf["pval"])
         shufcount = sum(i <= thispval for i in shufsorteddf["shufpval"])  # don't even think I needed to sort for this lol
         denom = pcount + shufcount # denominator for fdr calc TODO make sure this is right (not pcount/shufcount?)
-        fdr = pcount / denom
+        fdr = shufcount / denom
 
         golist.append(thisgo)
         plist.append(thispval)
         fdrlist.append(fdr)
+        tpdlist.append(thistpd)
 
     # create new df with cols: "goterm, pval, FDR"
-    newdf = pd.DataFrame({"goterm": golist, "pval": plist, "FDRatThisCutoff": fdrlist})
+    newdf = pd.DataFrame({"goterm": golist, "tpd": tpdlist, "pval": plist, "FDRatThisCutoff": fdrlist})
 
     # save df
-    print(newdf)
     newdf.to_csv(outfile)
 
 
@@ -2187,8 +3569,7 @@ def get_real_v_null_significants(resultscsv, startstopstep=(0.1, 0, -0.00001),
             # get count in list of pval and shufpval <= pval
             pcount = sum(j <= i for j in df["pval"])
             shufpcount = sum(j <= i for j in df["shufpval"])
-            denom = pcount + shufpcount  # denominator for fdr calc
-            fdr = shufpcount / denom
+            fdr = shufpcount / pcount
 
             if monotonic:  # check if monotonic transformation option is selected (True by default)
                 if fdr < lowestfdr:  # always ensures fdr that gets written is the lowest possible
@@ -2201,49 +3582,95 @@ def get_real_v_null_significants(resultscsv, startstopstep=(0.1, 0, -0.00001),
             f.write(str(i) + ", " + str(pcount) + ", " + str(shufpcount) + ", " + str(lowestfdr) + "\n")
 
 
-# plots the number of terms passing significance threshold at each FDR value
-# input should be csv from get_real_v_null_significants
-def plot_passing_terms_v_fdr_fig(inputcsv, outfile="numtermsVfdrFig.png"):
-
-    df = pd.read_csv(inputcsv, sep=", ")  # read input csv into data frame
-    df = df.astype({"pvalThreshold": "float", "numReal": "int", "numShuf": "int", "fdr": "float"})
-    newdflist = []
-    # filter dataframe so there is only one row per FDR value
-    currentfdr = 0
-    for index, row in df.iterrows():
-        if row["fdr"] != currentfdr:  # new fdr at row means we are at the new best threshold (most real hits / fdr)
-            newdflist.append({"pvalThreshold": row["pvalThreshold"], "numReal": row["numReal"], "numShuf": row["numShuf"],
-                              "fdr": row["fdr"]})
-            currentfdr = row["fdr"]  # update to new fdr for row
-
-    newdf = pd.DataFrame.from_records(newdflist)  # convert from list of dicts to df
-
-    # make plot using new filtered df
-    plt.figure(figsize=(8, 6))  # Optional: Adjust the figure size
-    plt.scatter(newdf["fdr"], newdf["numReal"], marker='o', color='b', alpha=0.5)
-    #plt.title("Number of real significant GO terms versus False Discovery Rate")
-    plt.xlabel("False Discovery Rate")
-    plt.xlim(0, 0.25)
-    plt.ylim(0, 150)
-    plt.ylabel("Number of statistically significantly clustered GO terms")
-    plt.savefig(outfile)
-
-
 # takes a graph and outputs a list of node ids annotated with a given go term
-def get_nodes_with_term(graphfile, term):
-    g = load_graph(graphfile)
+def get_nodes_with_term(graph, term, cytoscape=False):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
 
     nodelist = []
     for v in g.vertices():
         for t in g.vp.goterms[v]:
             if t == term:
-                nodelist.append("n" + str(int(v)))
+                if cytoscape:
+                    nodelist.append("n" + str(int(v)))
+                else:
+                    nodelist.append(int(v))
 
     return nodelist
 
 
+# takes list of clusters and graph, writes one file per cluster with all the genes on that cluster's nodes
+def prep_clusters_ontologizer(mclfile, graph, outdir="./mclClusterFiles/", verbose=False, clusterfile_delim=","):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+
+    numlines = sum(1 for line in open(mclfile))  # total number of lines in file
+    if verbose:
+        print("files to create: " + str(numlines))
+    namecounter = 1  # ensures each cluster gets a unique filename equal to the line number
+
+    # check if outdir exists and if not create it
+    if not os.path.exists(outdir):
+        os.mkdir(outdir)
+
+    # load mcl results file
+    f = open(mclfile, "r")
+
+    print("working...")
+
+    # for each line in mcl file, take as list of nodes, then iterate through list adding all genes at node to genelist
+    for line in f:
+        if verbose:
+            print(str(namecounter) + "/" + str(numlines), flush=True)
+        strlist = line.split(clusterfile_delim)
+        nodelist = [int(x) for x in strlist[:-1]]  # convert strings to ints
+        if verbose:
+            print(nodelist)
+        genelist = []
+        for node in nodelist:
+            if verbose:
+                    print(str(node) + ": " + str(g.vp.genes[node]))
+            if g.vp.genes[node]:
+                genelist.extend(list(g.vp.genes[node]))
+
+            else:
+                print(str(node) + " no genes found")
+
+        genelist = list(set(genelist))  # before writing, make sure all genes in list are unique (TODO: right??)
+        if verbose:
+            print(genelist)
+
+        # open new file in outdir and write list of genes to it
+        # if there are no genes in the cluster, append EMPTY to filename
+        if not genelist:
+            outfilename = outdir + "cluster" + str(namecounter) + "_EMPTY.txt"
+        else:
+            numgenes = len(genelist)
+            outfilename = outdir + "cluster" + str(namecounter) + "_" + str(numgenes) + "genes.txt"
+
+        with open(outfilename, "w") as f2:
+            for gene in genelist:
+                f2.write(gene + "\n")
+            if verbose:
+                print(outfilename + " written")
+        namecounter = namecounter + 1  # increment name counter
+
+    f.close()
+
+
 # calculates A/B compartments from .hic file and annotates graph
-def annotate_ab_compartments(graphfile, hicfile, outfile, genomefile):
+def annotate_ab_compartments_hic(graphfile, hicfile, outfile, genomefile):
     hic = fanc.load(hicfile)  # load hic file into mem
     ab = fanc.ABCompartmentMatrix.from_hic(hic)  # get
     ev = ab.eigenvector()
@@ -2261,6 +3688,272 @@ def annotate_ab_compartments(graphfile, hicfile, outfile, genomefile):
         print(str(chr) + ":" + str(start) + "-" + str(end) + " -> " + str(compartment))
 
 
+# annotate nodes with genomic positions using a regions file (.bed)
+def annotate_node_genome_positions(graphfile, regionsfile):
+    # load graph and regions file to get chr, start and end positions for each node and make that info a graph annotation
+    g = load_graph(graphfile)
+    with open(regionsfile, "r") as rf:
+        pos_vp = g.new_vertex_property("string")
+        vcount = 0
+        for line in rf:
+            chrom, startpos, endpos = line.strip().split()
+            pos_vp[vcount] = chrom + ":" + startpos + "-" + endpos
+            vcount = vcount + 1
+        g.vp.pos = pos_vp
+
+
+# parse genome fasta according to bins in binbedfile, then count and output G/C ratios for each bin
+# the regions file better be sorted in ascending order by chromosome and chrom position or else
+def get_node_gc_ratios(binbedfile, genomefastafile, outfile=None):
+
+    bf = open(binbedfile, "r")  #
+    gf = open(genomefastafile, "r")  # me and who?
+
+    # iterate through bedfile to get lists of node start positions
+    bin_chrom_start_list = []
+
+    for line in bf:
+        bin_chrom_start_list.append(int(line.split()[1]))
+    bf.close()
+
+    # iterate through genome file and count GC content for each node, at each bin boundary store the GC vs ATGC ratio in a list
+    node_gc_ratios_list = []  # list for storing the gc content ratio (NUMGC/NUMALLBASES) of each region
+    pos_counter = 0
+    base_counter = 0
+    gc_counter = 0
+    done_flag = 0
+    nextpos = bin_chrom_start_list.pop(0)
+
+    for line in gf:
+
+        if done_flag:  # if no more bins to get gc ratios for, break loop
+            break
+
+        if line.startswith(">"):
+            if base_counter != 0:
+                gc_ratio = float(gc_counter)/float(base_counter)
+                node_gc_ratios_list.append(gc_ratio)
+                pos_counter = 0
+                base_counter = 0
+                gc_counter = 0
+
+        else:
+            base_list = [x for x in line]
+            base_list.pop()  # remove newline character from line list so it is not counted as a base
+            for b in base_list:
+                # add base to counts depending on identity
+                base_counter = base_counter + 1
+                if b == "G" or b == "C":
+                    gc_counter = gc_counter + 1
+
+                pos_counter = pos_counter + 1
+
+                if pos_counter >= nextpos:
+                    gc_ratio = float(gc_counter) / float(base_counter)
+                    node_gc_ratios_list.append(gc_ratio)
+                    #print(str(gc_counter) + "/" + str(base_counter))  #TODO REMOVE WHEN DONE
+                    #print(gc_ratio)  #TODO REMOVE WHEN DONE
+
+                    base_counter = 0
+                    gc_counter = 0
+
+                    if bin_chrom_start_list:  # get next startpos if there is one
+                        nextpos = bin_chrom_start_list.pop(0)
+                        #print(nextpos)  #TODO REMOVE WHEN DONE
+
+                    else:  # else raise done flag and break loop
+                        done_flag = 1
+                        break
+
+    gf.close()
+
+    if outfile:
+        with open(outfile, "w") as outf:
+            for gc in node_gc_ratios_list:
+                outf.write(str(gc) + "\n")
+
+    return node_gc_ratios_list
+
+
+# annotate graph nodes with G/C ratio as a vertex property "gc_ratio"
+def annotate_nodes_with_gc(graph, gclist, outfile):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print("bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+
+    gc_vp = g.new_vertex_property("double")
+
+    for i in range(0, len(gclist)):
+        gc_vp[g.vertex(i)] = gclist[i]
+
+    g.vp["gc_ratio"] = gc_vp
+    g.save(outfile)
+
+
+# takes a graph file and annotates it with value of first principal component "ab_eigenval" for getting A/B compartments
+def annotate_compartments_no_gc(graph, outfile):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    adjacency_matrix = adjacency(g, weight=g.ep.weight).toarray()  # Compute the weighted adjacency matrix
+    pca = PCA(n_components=1)
+    X = pca.fit_transform(adjacency_matrix)
+
+    print(X)
+    print(type(X))
+    print(X.shape)
+    xlist = [float(x[0]) for x in X.tolist()]
+    print(xlist)
+    print(len(xlist))
+
+    ab_vp = g.new_vertex_property("double")
+
+    for i in range(len(xlist)):
+        ab_vp[g.vertex(i)] = xlist[i]
+
+    g.vp["ab_eigenval"] = ab_vp
+    g.save(outfile)
+
+
+# only use if annotated with above function
+def ab_cluster_report(graph, clusterfile, outfile="clusters_ab_report.tsv"):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    with open(outfile, "w") as outf:
+        outf.write("numV\tnumNeg\tnumPos\tposRatio\n")
+        with open(clusterfile, "r") as f:
+            for line in f:  # for each node in cluster
+                vlist = line.split(",")
+                ablist = []
+
+                for v in vlist:  # get corresponding eigenvalues of these nodes
+                    ablist.append(g.vp.ab_eigenval[v])
+
+                numv = str(len(ablist))
+                numpos = str(len([x for x in ablist if x >= 0]))
+                numneg = str(len([x for x in ablist if x < 0]))
+                posratio = str(float(numpos)/float(numv))
+
+                outf.write(numv + "\t" + numneg + "\t" + numpos + "\t" + posratio + "\n")
+
+
+# uses ab_eigenval and gc_ratio vertex properties to assign A/B compartment labels to nodes as vp "ab_compartment"
+def determine_ab_compartments(graph, outfile, verbose=False):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    if verbose:
+        # get number of nodes for use in progress bars
+        vcount = 0
+        for v in g.vertices():
+            vcount = vcount+1
+
+    # build list of nodes for neg and pos compartments
+    neg_vlist = []
+    pos_vlist = []
+    if verbose:
+        print("Building compartment nodelists...")
+        pbar = tqdm(total=vcount)
+    for v in g.vertices():
+        if g.vp.ab_eigenval[v] >= 0:
+            pos_vlist.append(v)
+        else:
+            neg_vlist.append(v)
+        if verbose:
+            pbar.update()
+
+    # get gc ratios for each of those lists
+    neg_gclist = []
+    pos_gclist = []
+
+    # determine which compartment is A and which is B
+    if verbose:
+        print("Determining compartment gc ratios...")
+    for v in neg_vlist:  # get list of GC ratios for negative compartment
+        neg_gclist.append(g.vp.gc_ratio[v])
+    for v in pos_vlist:  # get list of GC ratios for positive compartment
+        pos_gclist.append(g.vp.gc_ratio[v])
+
+    # get the average GC content ratio for each compartment
+    neg_gc_avg = sum(neg_gclist) / len(neg_gclist)
+    if verbose:
+        print("Negative compartment avg GC ratio is " + str(neg_gc_avg) + "...")
+    pos_gc_avg = sum(pos_gclist) / len(pos_gclist)
+    if verbose:
+        print("Positive compartment avg GC ratio is " + str(pos_gc_avg) + "...")
+
+    # assign "A" to whichever commpartment has the higher GC ratio, "B" to other
+    if neg_gc_avg > pos_gc_avg:
+        neg = "A"  # negative values are A compartment
+        pos = "B"  # positive values are B compartment
+        if verbose:
+            print("Negative is A, Positive is B...")
+
+    elif pos_gc_avg > neg_gc_avg:
+        neg = "B"  # negative values are B compartment
+        pos = "A"  # positive values are A compartment
+        if verbose:
+            print("Positive is A, Negative is B...")
+    else:
+        print("Could not determine A/B compartments. Stopping...")
+        sys.exit()
+
+    # create new vertex property "ab_compartment" and fill it with compartment labels
+    ab_vp = g.new_vertex_property("string")
+
+    if verbose:
+        print("Assigning A/B compartment status to nodes...")
+        pbar = tqdm(total=vcount)
+    for v in g.vertices():
+        if g.vp.ab_eigenval[v] >= 0:  # label positive eigenvalues with compartment determined above
+            ab_vp[v] = pos
+        else:  # label negative eigenvalues with compartment determined above
+            ab_vp[v] = neg
+        if verbose:
+            pbar.update()
+
+    # make internal
+    g.vp.ab_compartment = ab_vp
+
+    # save graph
+    if verbose:
+        print("Saving...")
+    g.save(outfile)
+
+
+# for use by annotate_ab_compartments()
+# uses outputs from compartments_pca and determine_ab() to label input graph with compartments as node annotations
+#TODO FINISH
+def label_ab():
+    x = 1
+
+
 # opens tad file (.bed format) and creates a {[chrom]:[list of region bounds], ...} dictionary
 def tads2dict(tadfile):
 
@@ -2275,6 +3968,374 @@ def tads2dict(tadfile):
         taddict[chrom].append(binbounds)
 
     return taddict
+
+
+# performs spectral clustering on graph
+def do_spectral_clustering(graph, outfile, method="OPTICS"):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    # get graph spectrum for clustering
+    adjacency_matrix = adjacency(g, weight=g.ep.weight).toarray()  # Compute the weighted adjacency matrix
+    degree_matrix = np.diag(adjacency_matrix.sum(axis=0))  # Compute the degree matrix for weighted graph
+    laplacian_matrix = degree_matrix - adjacency_matrix  # Compute the Laplacian matrix
+    eigenvalues, eigenvectors = eigsh(laplacian_matrix, k=3, which='SM')  # Eigenvalue Decomposition
+
+    # do OPTICS Clustering
+    clust = OPTICS(min_samples=5, xi=0.05).fit(eigenvectors)  # do clustering
+    # cluster_labels = clust.labels_[clust.ordering_]
+    cluster_labels = clust.labels_
+
+    clusternodedict = {}
+    node = 0
+    for i in [int(x) for x in cluster_labels]:
+        if i == -1:
+            node = node + 1
+            continue
+        else:
+            if i in clusternodedict.keys():
+                clusternodedict[i].append(node)
+            else:
+                clusternodedict[i] = [node]
+            node = node + 1
+
+    with open(outfile, "w") as f:
+        for k in clusternodedict.keys():
+            f.write(",".join([str(x) for x in clusternodedict[k]]) + "\n")
+
+
+# performs Markov clustering on graph
+def do_markov_clustering(graph, outfile, inflation=2):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    matrix = adjacency(g, weight=g.ep.weight).toarray()
+
+    result = mcl.run_mcl(matrix, inflation=inflation)  # run MCL
+    clusters = mcl.get_clusters(result)  # get clusters
+
+    with open(outfile, "w") as f:
+        for line in clusters:
+            writeline = str(line).split("(")[-1].split(")")[0] + "\n"
+            f.write(str(writeline))
+
+
+# gets enrichment of GO terms for all clusters in cluster file from
+def get_go_enrichments(graph, clustersfile, outfile, go_only=True):
+    # load graph
+    if type(graph) == str:
+        g = load_graph(graph)
+    elif type(graph) == Graph:
+        g = graph
+    else:
+        print(
+            "bad argument: Graph should be a file name (<class 'str'>) or graph-tool graph object (<class ‘graph_tool.Graph‘>)")
+        sys.exit()
+
+    # read in cluster file
+    with open(clustersfile, "r") as f:
+        resultsDFlist = []
+        for line in f:  # each line is a cluster
+            splitlist = [int(x) for x in line.split(",")[:-1]]  # get list of nodes in cluster
+            genelist = []
+            for node in splitlist:
+                genelist.extend(g.vp.genes[node])
+
+            # for cluster in file
+            gp = GProfiler(return_dataframe=True)
+            if genelist:
+                if go_only:
+                    newDF = gp.profile(organism='hsapiens', query=genelist,
+                                       sources=["GO:MF", "GO:CC", "GO:BP"], no_evidences=False)
+                else:
+                    newDF = gp.profile(organism='hsapiens', query=genelist, no_evidences=False)
+
+                newDF.to_csv(outfile, mode='a')
+
+
+# function for plotting GO terms / node distribution
+def plot_go_terms_per_node(graphfile, binsize=5, outfile="goTermPerNodeHistogram.png"):
+    g = load_graph(graphfile)  # load graph
+    countlist = []  # list for storing go term count for every node
+    for v in g.vertices():
+        terms = g.vp.goterms[v]
+        countlist.append(len(terms))  # append length of list retrieved from property map as number of terms
+
+    # Create histogram
+    plt.hist(countlist, bins=binsize, color='black', alpha=0.7, rwidth=0.85)
+
+    # Add labels and title
+    plt.xlabel('Number of GO terms per node')
+    plt.ylabel('Count')
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting genes / node distribution
+def plot_genes_per_node(graphfile, binsize=5, outfile="genesPerNodeHistogram.png"):
+    g = load_graph(graphfile)
+    countlist = []  # list for storing go term count for every node
+    for v in g.vertices():
+        terms = g.vp.genes[v]
+        countlist.append(len(terms))  # append length of list retrieved from property map as number of terms
+
+    # Create histogram
+    plt.hist(countlist, bins=binsize, color='black', alpha=0.7, rwidth=0.85)
+
+    # Add labels and title
+    plt.xlabel('Number of genes per node')
+    plt.ylabel('Count')
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting degree distribution
+def plot_degree_distribution(graphfile, binsize=5, outfile="degreeHistogram.png"):
+    g = load_graph(graphfile)
+    countlist = []  # list for storing go term count for every node
+    for v in g.vertices():
+        countlist.append(int(v.out_degree()))  # append length of list retrieved from property map as number of terms
+
+    # Create histogram
+    plt.hist(countlist, bins=binsize, color='black', alpha=0.7, rwidth=0.85)
+
+    # Add labels and title
+    plt.xlabel('Degree per node')
+    plt.ylabel('Count')
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting distribution of edge weights
+def plot_edge_weight_distribution(graphfile, binsize=100, outfile="edgeWeightHistogram.png", log=False):
+    print("loading " + graphfile + " for plotting...")
+    g = load_graph(graphfile)
+
+    hist, bins, _ = plt.hist(g.ep.weight.a, bins=binsize)
+    if log:
+        print(bins)
+        logbins = np.logspace(0, np.log10(bins[-1]+1), num=binsize)
+    else:
+        logbins = binsize
+
+    plt.clf()
+    # Create histogram
+    plt.hist(g.ep.weight.a, bins=logbins, color='black')
+
+    # Add labels and title
+    plt.xlabel('Edge weight')
+    plt.ylabel('Count')
+    #plt.xlim(0.1, 1000)  # why does setting this result in such a strange plot?
+    if log:
+        plt.yscale('log')
+        plt.xscale('log')  # TODO remove this line
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting distribution of edge weights
+def plot_inverted_edge_weight_distribution(graphfile, binsize=100, outfile="edgeWeightHistogram.png", log=False):
+    print("loading " + graphfile + " for plotting...")
+    g = load_graph(graphfile)
+
+    # invert all weights 1/x
+    inv_weights = [1/x for x in g.ep.weight.a if x > 0]
+
+    hist, bins, _ = plt.hist(inv_weights, bins=binsize)
+    if log:
+        print(bins)
+        logbins = np.logspace(0, np.log10(bins[-1]+1), num=binsize)
+    else:
+        logbins = binsize
+
+    plt.clf()
+    # Create histogram
+    plt.hist(g.ep.weight.a, bins=logbins, color='black')
+
+    # Add labels and title
+    plt.xlabel('Edge weight')
+    plt.ylabel('Count')
+    #plt.xlim(0.1, 1000)  # why does setting this result in such a strange plot?
+    if log:
+        plt.yscale('log')
+        plt.xscale('log')  # TODO remove this line
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting distribution of edge weights
+def plot_raw_weight_distribution(graphfile, binsize=100, outfile="edgeWeightHistogram.png", log=False):
+    print("loading " + graphfile + " for plotting...")
+    g = load_graph(graphfile)
+
+    hist, bins, _ = plt.hist(g.ep.weight.a, bins=binsize)
+    if log:
+        logbins = np.logspace(np.log10(bins[0]), np.log10(bins[-1]+1), len(bins))
+    else:
+        logbins = binsize
+
+    plt.clf()
+    # Create histogram
+    plt.hist(g.ep.raw_weight.a, bins=logbins, color='black')
+
+    # Add labels and title
+    plt.xlabel('Edge weight')
+    plt.ylabel('Count')
+    #plt.xlim(0.1, 1000)  # why does setting this result in such a strange plot?
+    if log:
+        plt.yscale('log')
+        plt.xscale('log')  # TODO remove this line
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting edge weights from before transformation
+def plot_raw_weight_distribution(graphfile, binsize=100, outfile="rawWeightHistogram.png"):
+    print("loading " + graphfile + " for plotting...")
+    g = load_graph(graphfile)
+
+    hist, bins, _ = plt.hist(g.ep.raw_weight.a, bins=binsize)
+    logbins = np.logspace(np.log10(bins[0]), np.log10(bins[-1]+1), len(bins))
+    plt.clf()
+    # Create histogram
+    plt.hist(g.ep.raw_weight.a, bins=logbins, color='black')
+
+    # Add labels and title
+    plt.xlabel('Raw edge weight')
+    plt.ylabel('Count')
+    plt.xlim(0.1, 1000)  # why does setting this result in such a strange plot?
+    plt.yscale('log')
+    plt.xscale('log')  # TODO remove this line
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# function for plotting shortest path distribution for all pairs of nodes
+def plot_shortest_path_pairs_distribution(APSPmatrix, binsize=100, outfile="pairwiseShortestPathsHistogram.png", log=False):
+    mat = np.loadtxt(open(APSPmatrix, "rb"), skiprows=1)[:, 1:]  # read distrn matrix w/o index col/row
+    nrows, ncol = mat.shape  # get nparray shape to use as number of rows/columns
+
+    # extract shortest paths from lower triangle of matrix
+    pathweights = mat[np.tril_indices(nrows, k=-1)]  # takes values in lower triangle of mat excluding diagonal
+
+    hist, bins, _ = plt.hist(pathweights, bins=binsize)
+    if log:
+        logbins = np.logspace(np.log10(bins[0]), np.log10(bins[-1]+1), len(bins))
+    else:
+        logbins = binsize
+    plt.clf()
+    # Create histogram
+    plt.hist(pathweights, bins=logbins, color='black')
+
+    # Add labels and title
+    plt.xlabel('Length(summed weight) of pairwise shortest paths')
+    plt.ylabel('Count')
+    if log:
+        plt.xscale('log')
+        plt.yscale('log')
+
+    # Save the figure
+    plt.savefig(outfile)
+    plt.close()
+
+
+# draws histogram of pvals in real and shuffled graphs to compare distributions (shuffled should be flat, real left skewed)
+def plot_real_shuffled_pval_distributions(results_file, outfile, stepsize=0.001):
+    with open(results_file, "r") as f:
+        pvals = []
+        shufpvals = []
+        for line in f:  # extract pval and shufpval cols/rows from resultsdf (which is in a really dumb format)
+            splitline = line.split(",")
+            if splitline[0] == "pval":
+                pvals = splitline[1:]
+            elif splitline[0] == "shufpval":
+                shufpvals = splitline[1:]
+
+    pylist = [float(x) for x in pvals]  # convert to numeric
+    shufpylist = [float(x) for x in shufpvals]  # convert to numeric
+    xlist = list(np.arange(0, 1 + stepsize, stepsize))
+
+    plt.clf()
+    # Create histogram
+    plt.hist(pylist, bins=xlist, alpha=0.5, label='real graph', color='blue', cumulative=False)
+    plt.hist(shufpylist, bins=xlist, alpha=0.5, label='null graph', color='black', cumulative=False)
+
+    # Add labels and title
+    plt.xlabel('p-value', fontsize=20)
+    plt.ylabel('# of GO terms in\n p-value range', fontsize=20)
+    plt.xlim(xlist[0], xlist[-1])
+    plt.legend(loc='upper right')
+    # Save the figure
+    plt.savefig(outfile, bbox_inches='tight')
+    plt.close()
+
+
+# draws histogram of significant pvals at decreasing thresholds to determine FDR cutoff (Panel A)
+def plot_fdr_pval_histogram(results_file, outfile, stepsize=0.001, log_axis=True):
+    with open(results_file, "r") as f:
+        pvals = []
+        shufpvals = []
+        for line in f:  # extract pval and shufpval cols/rows from resultsdf (which is in a really dumb format)
+            splitline = line.split(",")
+            if splitline[0] == "pval":
+                pvals = splitline[1:]
+            elif splitline[0] == "shufpval":
+                shufpvals = splitline[1:]
+
+    pylist = [float(x) for x in pvals]  # convert to numeric
+    shufpylist = [float(x) for x in shufpvals]  # convert to numeric
+    xlist = list(np.arange(stepsize, 0.1 + stepsize, stepsize))
+
+    if log_axis:
+        logbins = np.logspace(np.log10(xlist[0]), np.log10(xlist[-1]), len(xlist))
+    else:
+        logbins = xlist
+
+    plt.clf()
+    # Create histogram
+    plt.hist(pylist, bins=logbins, alpha=0.5, label='real graph', color='blue', cumulative=True)
+    plt.hist(shufpylist, bins=logbins, alpha=0.5, label='null graph', color='black', cumulative=True)
+
+    # Add labels and title
+    plt.xlabel('p-value threshold', fontsize=20)
+    plt.ylabel('# of GO terms with\n p-value < threshold', fontsize=20)
+    plt.xlim(xlist[0], xlist[-1])  # why does setting this result in such a strange plot?
+    if log_axis:
+        plt.yscale('log')
+        plt.xscale('log')  # TODO remove this line
+    plt.legend(loc='upper left')
+    # Save the figure
+    plt.savefig(outfile, bbox_inches='tight')
+    plt.close()
+
 
 # plots correlation of TPD vs # of interchromosomal contacts for each go term or other annotation
 def plot_interchromosomal_contact_tpd_correlation(resultscsv, graph, outcsv=None, outplot=None, prop="goterms"):
@@ -2351,6 +4412,38 @@ def plot_interchromosomal_contact_tpd_correlation(resultscsv, graph, outcsv=None
     corplot.savefig(outplot)
 
 
+# plots the number of terms passing significance threshold at each FDR value
+# input should be csv from get_real_v_null_significants
+def plot_passing_terms_v_fdr_fig(inputcsv, outfile="numtermsVfdrFig.png", xlim=0.25, ylim=150, logy=False):
+
+    df = pd.read_csv(inputcsv, sep=", ")  # read input csv into data frame
+    df = df.astype({"pvalThreshold": "float", "numReal": "int", "numShuf": "int", "fdr": "float"})
+    newdflist = []
+    # filter dataframe so there is only one row per FDR value
+    currentfdr = 0
+    for index, row in df.iterrows():
+        if row["fdr"] != currentfdr:  # new fdr at row means we are at the new best threshold (most real hits / fdr)
+            newdflist.append({"pvalThreshold": row["pvalThreshold"], "numReal": row["numReal"], "numShuf": row["numShuf"],
+                              "fdr": row["fdr"]})
+            currentfdr = row["fdr"]  # update to new fdr for row
+
+    newdf = pd.DataFrame.from_records(newdflist)  # convert from list of dicts to df
+
+    # make plot using new filtered df
+    plt.figure(figsize=(8, 6))  # Optional: Adjust the figure size
+    plt.scatter(newdf["fdr"], newdf["numReal"], marker='o', color='b', alpha=0.5)
+    #plt.title("Number of real significant GO terms versus False Discovery Rate")
+    plt.xlabel("False Discovery Rate")
+    plt.xlim(0, xlim)
+    if logy:
+        plt.yscale("log")
+    else:
+        plt.ylim(0, ylim)
+    plt.ylabel("Number of statistically significantly clustered GO terms")
+    plt.savefig(outfile)
+    plt.close()
+
+
 # full run of the pipeline, from sam files to final results dataframe plus figures
 # files that need to be in filedir:
 # - map(HUMAN_9606_idmapping_selected.tsv)
@@ -2358,8 +4451,8 @@ def plot_interchromosomal_contact_tpd_correlation(resultscsv, graph, outcsv=None
 # - go obo(go-basic.obo)
 # - GothicAPSP.so
 # - Ensembl2Reactome_All_Levels.txt
-def gothic_full_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, vmax=100, degreecutoff=5000, ncores=1,
-                    numshuffles=3000000, step=0, endstep=12, binfile=None, saveadjlist=False):
+def gothic_full_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, vmax=10000, ncores=1,
+                    step=0, endstep=12, binfile=None, saveadjlist=False, filterlevel=0):
     start = timeit.default_timer()
 
     if binfile:
@@ -2402,7 +4495,7 @@ def gothic_full_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, v
         goobo = filedir + "/go-basic.obo"
         reactomemap = filedir + "/Ensembl2Reactome_All_Levels.txt"
         newgraphname = runname + "_incompleteannotated.graphml"
-        genes_go_annotate(graphname, mapfile=mymap, gencodefile=gencode, m=binsize,
+        genes_go_annotate(graphname, mapfile=mymap, gencodefile=gencode, binsize=binsize,
                           binfile=binfile, outfile=newgraphname, go_obo=goobo)
         oldgraphname = newgraphname
         newgraphname = runname + "_annotated.graphml"
@@ -2411,42 +4504,65 @@ def gothic_full_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, v
         stop = timeit.default_timer()  # Timer Block
         print('Global Runtime(AnnotateStep): ', stop - start)  # Timer Block
 
-    # normalize, invert, trim by degree
+    # normalize, adjust weights, filter, extract largest component
     if step <= 4 <= endstep:
         print("Normalizing...")
         graphname = runname + "_incompleteannotated.graphml"
         newgraphname = runname + "_normalized.graphml"
-        # skbalance(graphname, outfile=newgraphname)  # deprecated
-        krres = str(binsize/1000) + "kb"  # resolution string for gcmapexplorer
-        kr_balance(graphname, krres, outfile=newgraphname)
-        print("Inverting...")
-        graphname = newgraphname
-        newgraphname = runname + "_inverted.graphml"
-        invert_weights(graphname, outfile=newgraphname)
-        # TODO reintroduce this block if we decide we still want to trim high degree nodes (edge trimmming should be enough)
-        # print("Trimming...")
+        cooname = runname + "prenormCOO.txt"
+        normcooname = runname + "normedCOO.txt"
+        prenorm_filter(graphname, graphname)  #filter edges with only one contact before normalizing
+        make_graph_coo(graphname, outfile=cooname)
+        ice_balance(cooname, normcooname)
+        update_weights_from_coo(graphname, normcooname, newgraphname)
+
+        if filterlevel > 0:
+            print("filtering edges...")
+            graphname = newgraphname
+            fpstring = "Top" + str(int(filterlevel * 100)) + "p"
+            newgraphname = runname + "_" + fpstring + "filtered.gt"
+            create_top_edges_graph(graphname, threshold=filterlevel, outfile=newgraphname)
+        else:
+            g = load_graph(newgraphname)
+            g.save(runname + ".gt")
+
+        # print("Modifying edge weights...")
         # graphname = newgraphname
-        # newgraphname = runname + "_trimmed.graphml"
-        # trim_nodes_by_degree(graphname, newgraphname, degreecutoff=degreecutoff)
-        stop = timeit.default_timer()  # Timer Block
+        # newgraphname = runname + "_filteredModifiedEdges.gt"
+        # modify_weights(graphname, outfile=newgraphname)
+        # stop = timeit.default_timer()  # Timer Block
         print('Global Runtime(NormalizeStep): ', stop - start)  # Timer Block
 
     # calculate All Pairs Shortest Paths (APSP) and create distance matrix
     if step <= 5 <= endstep:
-        newgraphname = runname + "_inverted.graphml"
-        distgraphname = runname + "_wdistances.graphml"
+        if filterlevel > 0:
+            newgraphname = runname + "_filtered.gt"
+        else:
+            newgraphname = runname + ".gt"
+
+        distgraphname = runname + "_wdistances.gt"
         annotate_apsp(newgraphname, distgraphname)  # calculate all pairs shortest paths as graph annotations
         matfilename = runname + "_distmatrix.tsv"
         distmatrix_from_annotations(distgraphname, outfile=matfilename)  # convert/format distances to distance matrix
         stop = timeit.default_timer()  # Timer Block
         print('Global Runtime(DijkstraStep): ', stop - start)  # Timer Block
 
-    # convert from .graphml to .gt
+    # plot edge weight and shortest paths distributions, save as base file name for all future uses
     if step <= 6 <= endstep:
-        print("Converting to .gt...")
-        graphname = runname + "_inverted.graphml"
+        graphname = runname + "_wdistances.gt"
         newgraphname = runname + ".gt"  # naming convention assumes basic graph name is the complete one TODO is that ok?
-        graphml_to_gt(graphname, newgraphname)
+        matfilename = runname + "_distmatrix.tsv"
+        weightplotname = runname + "_edgeWeightPlot.png"
+        apspplotname = runname + "_APSPdistributionPlot.png"
+
+        print("Saving graph as " + newgraphname + "...")
+        g = load_graph(graphname)
+        g.save(newgraphname)
+        del g
+
+        print("Plotting edge weight and shortest paths distributions...")
+        plot_edge_weight_distribution(graphname, outfile=weightplotname)
+        plot_shortest_path_pairs_distribution(matfilename, outfile=apspplotname)
 
     # generate graph report
     if step <= 7 <= endstep:
@@ -2459,22 +4575,25 @@ def gothic_full_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, v
         graphname = runname + ".gt"
         print("Starting MC sampling...")
         matfilename = runname + "_distmatrix.tsv"
-        vlens = get_vlengths(graphname)
+        tvlengths = get_vlengths(graphname)  # gets list of k for mc sampling
+        vlengths = [i for i in tvlengths if i <= vmax]  # trims list of k to only include vals less than vmax
         distrnfile = runname + "_distributions.csv"
-        montecarlo_sample_tpds(matfilename, vlens, graphname, ncores=ncores, outfile=distrnfile)
+        montecarlo_sample_tpds(matfilename, vlengths, graphname, ncores=ncores, outfile=distrnfile)
         stop = timeit.default_timer()  # Timer Block
         print('Global Runtime(MCsamplingStep): ', stop - start)  # Timer Block
 
     # create shuffled graph
     if step <= 9 <= endstep:
+        print("Shuffling graph annotations...")
         graphname = runname + ".gt"
         newgraphname = runname + "_goshuffled.gt"
-        label_swap(graphname, outfile=newgraphname, m=numshuffles)
+        swap_all_goterms(graphname, outfile=newgraphname)
         stop = timeit.default_timer()  # Timer Block
         print('Global Runtime(ShuffleStep): ', stop - start)  # Timer Block
 
-    # get real and shuffled TPDs for all go terms
+    # get real and shuffled TPDs and p-values for all go terms
     if step <= 10 <= endstep:
+        print("Getting real and shuffled TPDs and p-values...")
         graphname = runname + ".gt"
         newgraphname = runname + "_goshuffled.gt"
         matfilename = runname + "_distmatrix.tsv"
@@ -2487,22 +4606,124 @@ def gothic_full_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, v
 
     # get final dataframe with "nnodes", "tpd", "pval", "shuftpd", "shufpval" for all go terms
     if step <= 11 <= endstep:
+        print("Collecting final results...")
         graphname = runname + ".gt"
         distrnfile = runname + "_distributions.csv"
         resultscsvname = runname + "_resultsDF.csv"
         topgolistname = runname + "_topGOterms.csv"
+        fdrthresholdsname = runname + "_FDRthresholds.csv"
+        fdrplotname = runname + "_FDRpvalComparePlot.png"
+        pvaldistrnplotname = runname + "_pvalHistogram.png"
 
         df = get_go_tpd_pvals(graphname, runname + "_realTPDs.csv", runname + "_shuffledTPDs.csv", distrnfile)
         df.to_csv(resultscsvname)
 
         # also get list of top go terms with FDR
         get_top_goterms(resultscsvname, outfile=topgolistname)
+        get_real_v_null_significants(resultscsvname, outfile=fdrthresholdsname)
 
         # plots
-        pvalhistofig = plot_real_shuffled_tpd_distributions(df)
-        pvalhistofig.write_image(runname + "_pvalHistogram.png")
-        fdrfig = plot_fdr_pval_histogram(df)
-        fdrfig.write_image(runname + "_FDRpvalComparePlot.png")
+        plot_real_shuffled_pval_distributions(resultscsvname, pvaldistrnplotname)
+        plot_fdr_pval_histogram(resultscsvname, fdrplotname)
 
         stop = timeit.default_timer()  # Timer Block
         print('Global Runtime(EndStep): ', stop - start)  # Timer Block
+
+
+def gothic_full_clustering_run(runname, sam1=None, sam2=None, filedir=".", binsize=80000, vmax=10000, ncores=1,
+                    step=0, endstep=12, binfile=None, saveadjlist=False, filterlevel=0.5):
+    start = timeit.default_timer()
+
+    if binfile:
+        bindict = bins_to_dict(binfile)
+        print("Bin dict created from file...")
+    else:
+        bindict = None
+
+    # create graph
+    if step <= 1 <= endstep:
+        print("Creating Graph...")
+        adjlist = sam_adjacencies(sam1, sam2, m=binsize, bins=bindict, verbose=True)
+        print("Adjacency list created...")
+        if saveadjlist:  # write adjacency list to file if saveadjlist option is true
+            print("Writing adjacency list to file...")
+            adjlistoutfile = runname + "_ADJLIST.tsv"
+            save_adjlist(adjlist, adjlistoutfile)
+
+    # convert adjlist to graphml
+    if step <= 2 <= endstep:
+        print("Converting adjlist to .graphml...")
+        graphname = runname + "_noannotation.graphml"
+        if saveadjlist:
+            adjlist = []  # lil hack to overwrite the adjlist or else create one if there is none (ie start w this step)
+            del adjlist  # clear up memory from filled adjlist dictionary object
+            adjlistoutfile = runname + "_ADJLIST.tsv"
+            adjlist_file_to_graphml(adjlistoutfile, outfile=graphname)
+        else:
+            hic_adjlist_to_graphml(adjlist, fileprefix=graphname)
+            del adjlist  # clear up memory from filled adjlist dictionary object
+        stop = timeit.default_timer()  # Timer Block
+        print('Global Runtime(GraphStep): ', stop - start)  # Timer Block
+
+    # annotate graph
+    if step <= 3 <= endstep:
+        print("Annotating graph...")
+        graphname = runname + "_noannotation.graphml"
+        mymap = filedir + "/HUMAN_9606_idmapping_selected.tsv"
+        gencode = filedir + "/gencode_pcgenes.csv"
+        goobo = filedir + "/go-basic.obo"
+        reactomemap = filedir + "/Ensembl2Reactome_All_Levels.txt"
+        newgraphname = runname + "_incompleteannotated.graphml"
+        genes_go_annotate(graphname, mapfile=mymap, gencodefile=gencode, binsize=binsize,
+                          binfile=binfile, outfile=newgraphname, go_obo=goobo)
+        oldgraphname = newgraphname
+        newgraphname = runname + "_annotated.graphml"
+        reactome_annotate(oldgraphname, mapfile=reactomemap, outfile=newgraphname)
+
+        stop = timeit.default_timer()  # Timer Block
+        print('Global Runtime(AnnotateStep): ', stop - start)  # Timer Block
+
+    # normalize, adjust weights, filter, extract largest component
+    if step <= 4 <= endstep:
+        print("Normalizing...")
+        graphname = runname + "_incompleteannotated.graphml"
+        newgraphname = runname + "_normalized.graphml"
+        cooname = runname + "prenormCOO.txt"
+        normcooname = runname + "normedCOO.txt"
+        prenorm_filter(graphname, graphname)  #filter edges with only one contact before normalizing
+        make_graph_coo(graphname, outfile=cooname)
+        ice_balance(cooname, normcooname)
+        update_weights_from_coo(graphname, normcooname, newgraphname)
+
+        print("filtering edges...")
+        graphname = newgraphname
+        fpstring = "Top" + str(int(filterlevel * 100)) + "p"
+        newgraphname = runname + "_" + fpstring + "filtered.gt"
+        create_top_edges_graph(graphname, threshold=filterlevel, outfile=newgraphname)
+        print('Global Runtime(NormalizeStep): ', stop - start)  # Timer Block
+
+    # plot edge weights and make graph report
+    if step <= 5 <= endstep:
+        graphname = newgraphname
+        weightplotname = runname + "_edgeWeightPlot.png"
+        generate_graph_report(graphname, outfile=runname + "graphReport.txt")
+        plot_edge_weight_distribution(graphname, outfile=weightplotname)
+
+    # do spectral optics and mcl clustering
+    if step <= 6 <= endstep:
+        graphname = newgraphname
+        fpstring = "Top" + str(int(filterlevel * 100)) + "p"
+        spectralresultsfile = runname + "_" + fpstring + "SpectralClusters.csv"
+        mclresultsfile = runname + "_MCLclusters.csv"
+
+        # do clustering
+        do_markov_clustering(graphname, mclresultsfile)
+        do_spectral_clustering(graphname, spectralresultsfile)
+
+        # do clustering enrichment
+        mcl_plotfile = runname + "_" + fpstring + "MCLenrichments.csv"
+        spectral_plotfile = runname + "_" + fpstring + "Spectralenrichments.csv"
+
+        get_go_enrichments(graphname, mclresultsfile, mcl_plotfile)
+        get_go_enrichments(graphname, spectralresultsfile, spectral_plotfile)
+
